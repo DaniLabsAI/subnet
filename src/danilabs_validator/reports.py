@@ -25,11 +25,13 @@ SCHEMA='danilabs.validator-report.v2'
 METRICS='gateway-terminal-v2'
 LEGACY_METRICS='gateway-terminal-v1'
 LEGACY_POLICY_VERSION='performance-v3-reliability-gated-tps50-ttft35-reliability10-ping5'
-POLICY_VERSION='performance-v4-terminal-success-reliability-tps50-ttft35-reliability10-ping5'
-MODEL_POLICY={'openai/gpt-oss-20b':{'tps':300,'ttft_ms':500,'budget':1}}
+POLICY_VERSION='performance-v5-multimodel-terminal-success-tps50-ttft35-reliability10-ping5'
+MODEL_POLICY={
+    'openai/gpt-oss-20b':{'tps':300,'ttft_ms':500,'budget':1,'context':131072},
+    'zai-org/GLM-5.3-Flash':{'tps':200,'ttft_ms':5000,'budget':1,'context':1048576},
+}
 COMPONENT_WEIGHTS={'tps':.50,'ttft':.35,'reliability':.10,'ping':.05}
 MAX_BYTES=2*1024*1024
-MAX_DECODE_TPS_MILLI=100_000_000
 
 
 class ReportError(ValueError):
@@ -53,14 +55,21 @@ class ReportSettings:
     poll_seconds:int=60
     quality_verifier_key_hex:str|None=None
     quality_evidence_path:str|None=None
+    burn_bps:int=10000
+    reward_mode:str='independent_quality'
 
     @classmethod
     def load(cls,path,network):
         obj=strict_json(Path(path).read_bytes())
         required={'url','public_key_hex','poll_seconds'}
         quality_fields={'quality_verifier_key_hex','quality_evidence_path'}
-        if set(obj) not in (required,required|quality_fields):raise ReportError('Invalid report configuration fields')
+        supplied=set(obj)-{'burn_bps','reward_mode'}
+        if supplied not in (required,required|quality_fields):raise ReportError('Invalid report configuration fields')
         result=cls(**obj)
+        if result.reward_mode not in ('independent_quality','platform_json'):
+            raise ReportError('Invalid validator reward mode')
+        if result.reward_mode=='platform_json' and quality_fields <= set(obj):
+            raise ReportError('Platform IM and separate-verifier modes are exclusive')
         endpoint=urlsplit(result.url)
         if (not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment
                 or endpoint.path!='/v1/validator/reports/latest'):
@@ -70,6 +79,7 @@ class ReportSettings:
             raise ReportError('Localnet reports require explicit loopback HTTP')
         if not re.fullmatch('[a-f0-9]{64}',result.public_key_hex):raise ReportError('Pin an sr25519 public key')
         if type(result.poll_seconds) is not int or not 15<=result.poll_seconds<=300:raise ReportError('Invalid report poll interval')
+        if type(result.burn_bps) is not int or not 0<=result.burn_bps<=10000:raise ReportError('Invalid report burn basis points')
         if quality_fields <= set(obj) and (
                 not isinstance(result.quality_verifier_key_hex,str)
                 or not re.fullmatch('[a-f0-9]{64}',result.quality_verifier_key_hex)
@@ -135,16 +145,19 @@ def score(report,identities):
     metrics=report.get('metrics_version')
     if metrics not in (LEGACY_METRICS,METRICS):raise ReportError('Unsupported report metric semantics')
     policy=POLICY_VERSION if metrics==METRICS else LEGACY_POLICY_VERSION
+    model_policy=MODEL_POLICY if metrics==METRICS else {'openai/gpt-oss-20b':MODEL_POLICY['openai/gpt-oss-20b']}
     scores=[];cohorts={};seen=set();uids=set()
     for miner in report['miners']:
         hotkey=miner['hotkey'];uid=integer(miner['uid'],65535)
+        integer(miner['registration_block'])
         if hotkey in seen or uid in uids:raise ReportError('Duplicate miner identity')
         seen.add(hotkey);uids.add(uid)
         if identities.get(hotkey)!={'uid':uid,'registration_block':miner['registration_block']}:
             raise ReportError('Finalized miner registration differs from report')
         completed,failed,cancelled,invalid,samples=[integer(miner[k]) for k in [
             'completed_requests','failed_requests','client_cancellations','invalid_completed_requests','valid_samples']]
-        if invalid+samples!=completed:raise ReportError('Completion counts are inconsistent')
+        non_autoregressive=integer(miner.get('non_autoregressive_completed_requests',0))
+        if invalid+samples+non_autoregressive!=completed:raise ReportError('Completion counts are inconsistent')
         # A terminal success may have no meaningful decode interval (e.g. one
         # output token). Keep it out of TPS cohorts without calling it a delivery
         # failure. Historical v1 reports retain their original scoring semantics.
@@ -167,12 +180,12 @@ def score(report,identities):
             buckets.add(key)
             if not re.fullmatch(r'p_(?:le_1024|le_8192|gt_8192)/o_(?:le_128|le_1024|gt_1024)',bucket):raise ReportError('Unknown workload definition')
             n=integer(model['samples']);model_samples+=n
-            tps=integer(model['decode_tps_milli'],MAX_DECODE_TPS_MILLI)/1000
+            tps=integer(model['decode_tps_milli'],100_000_000)/1000
             ttft=integer(model['p50_ttft_ms'],3_600_000)
             p95ttft=integer(model['p95_ttft_ms'],3_600_000)
             tokens=integer(model['output_tokens']);integer(model['input_tokens'])
             if not n or not tps or not 0<=ttft<=p95ttft or tokens<2*n:raise ReportError('Insufficient or inconsistent inference samples')
-            target=MODEL_POLICY.get(model_id)
+            target=model_policy.get(model_id)
             if target is None:continue
             components={'tps':tps/(tps+target['tps']),'ttft':target['ttft_ms']/(target['ttft_ms']+ttft),
                         'reliability':reliability,'ping':ping_factor}
@@ -188,12 +201,12 @@ def score(report,identities):
             'observed_ready_fraction':None if not states else ready/states,'cohorts':parts})
     shares={uid:0.0 for uid in uids}
     active_models={k[0] for k in cohorts}
-    model_budget=sum(MODEL_POLICY[k]['budget'] for k in active_models)
+    model_budget=sum(model_policy[k]['budget'] for k in active_models)
     for (model,bucket),rows in sorted(cohorts.items()):
         volume=sum(tokens for _,_,tokens in rows)
         model_volume=sum(tokens for (m,_),group in cohorts.items() if m==model for _,_,tokens in group)
         raw_total=sum(raw for _,raw,_ in rows)
-        budget=(MODEL_POLICY[model]['budget']/model_budget)*(volume/model_volume) if model_volume else 0
+        budget=(model_policy[model]['budget']/model_budget)*(volume/model_volume) if model_volume else 0
         for uid,raw,_ in rows:
             shares[uid]+=budget*raw/raw_total if raw_total else 0
     units={uid:math.floor(share*65535) for uid,share in shares.items() if share>0}
@@ -202,7 +215,7 @@ def score(report,identities):
     for uid in order[:remaining]:units[uid]+=1
     return {'policy_version':policy,'component_weights':COMPONENT_WEIGHTS,'scores':scores,
         'candidate_weights':[[uid,units[uid]] for uid in sorted(units) if units[uid]],
-        'chain_writes':False,'weights_submitted':False,'mode':'score_only_burn_100',
+        'chain_writes':False,'weights_submitted':False,'mode':'score_only',
         'report_id':report['report_id'],'report_sha256':report['report_sha256'],'window_end':report['window_end'],
         'epoch_index':report['epoch']['index'],'epoch_end_block':report['epoch']['end_block'],
         'next_update_estimate':report['next_update_estimate'],'quality_verification':'not_provided_by_performance_metrics',
@@ -210,9 +223,14 @@ def score(report,identities):
         'measurement_trust':{'timing':'gateway_observed','token_counts':'miner_reported','execution':'unattested'}}
 
 
-def weight_preview(result,chain,snapshot,settings):
+def weight_preview(result,chain,snapshot,settings,*,burn_bps=10000):
     """Check and encode proposed calls without a wallet, signature or submission."""
     candidate=result['candidate_weights'];reasons=[]
+    allocation=[]
+    if result.get('reward_eligible') is True:
+        from .weights import allocate_miner_weights
+        allocation=allocate_miner_weights(candidate,snapshot['owner']['uid'],burn_bps)
+        candidate=allocation
     validator=snapshot.get('validator') or {}
     minimum=snapshot.get('min_allowed_weights');maximum=snapshot.get('max_weight_limit')
     if not candidate:reasons.append('No eligible work in completed epoch')
@@ -245,8 +263,28 @@ def weight_preview(result,chain,snapshot,settings):
             encodings.append({'function':function,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
     return {'mode':'unsigned_dry_run','candidate_limits_pass':not reasons,'blocked_reasons':reasons,
             'rate_limit_ready_now':due,'unsigned_runtime_calls':encodings,
-            'signed':False,'submitted':False,'actual_policy':'burn_100_percent',
+            'signed':False,'submitted':False,'actual_policy':'signer_policy_controls_submission',
+            'preview_burn_bps':burn_bps,'qualified_allocation_weights':allocation,
             'policy_allows_miner_weights':False,'reveal_delay_epochs':snapshot.get('reveal_period_epochs')}
+
+
+def block_timestamp(substrate, block_hash):
+    try:
+        stamp=value(substrate.query('Timestamp','Now',[],block_hash=block_hash))
+    except Exception:
+        stamp=None
+    if stamp in (None,0):
+        # Pruned state can decode as zero. Timestamp.set is in the finalized block itself.
+        block=substrate.get_block(block_hash=block_hash)
+        timestamps=[]
+        for extrinsic in block['extrinsics']:
+            call=value(extrinsic)['call']
+            if call['call_module']=='Timestamp' and call['call_function']=='set':
+                timestamps.extend(arg['value'] for arg in call['call_args'] if arg['name']=='now')
+        if len(timestamps)!=1:raise ReportError('Missing or ambiguous block timestamp')
+        stamp=timestamps[0]
+    if type(stamp) is not int or stamp<=0:raise ReportError('Invalid block timestamp')
+    return stamp//1000
 
 
 class ReportClient:
@@ -270,8 +308,8 @@ class ReportClient:
         if (q('SubtensorModule','LastEpochBlock',[self.settings.netuid],parent)!=e['start_block']
                 or q('SubtensorModule','SubnetEpochIndex',[self.settings.netuid],e['end_hash'])!=e['index']
                 or q('SubtensorModule','Tempo',[self.settings.netuid],e['end_hash'])!=e['tempo_blocks']
-                or q('Timestamp','Now',[],e['start_hash'])//1000!=report['window_start']
-                or q('Timestamp','Now',[],e['end_hash'])//1000!=report['window_end']):
+                or block_timestamp(s,e['start_hash'])!=report['window_start']
+                or block_timestamp(s,e['end_hash'])!=report['window_end']):
             raise ReportError('Report epoch differs from independent finalized chain evidence')
 
     def poll(self,chain,snapshot):
@@ -287,22 +325,49 @@ class ReportClient:
                 report=verify(response.read(MAX_BYTES+1),response.headers,self.config.public_key_hex,self.settings,now,self.previous)
             cached=False
         self.check_epoch(report,chain,snapshot,check_boundaries=not cached)
+        # Validate every signed row before considering current eligibility.
+        # The immutable epoch report may retain registrations that have since
+        # retired. They must never earn or invalidate other verified miners.
+        platform_mode=self.config.reward_mode=='platform_json'
+        if platform_mode:
+            reported={m['hotkey']:{'uid':m['uid'],'registration_block':m['registration_block']}
+                      for m in report['miners']}
+            score(report,reported)
         # Recheck current identity even when the epoch snapshot is cached.
-        identities={}
+        identities={};eligible=[];excluded=[]
         for miner in report['miners']:
             hotkey=miner['hotkey']
             def q(name,args):return value(chain.substrate.query('SubtensorModule',name,args,block_hash=snapshot['source_hash']))
             uid=q('Uids',[self.settings.netuid,hotkey])
+            if uid is None and platform_mode:
+                excluded.append({'uid':miner['uid'],'reason':'not_registered_at_finalized_head'})
+                continue
             if type(uid) is not int or q('Keys',[self.settings.netuid,uid])!=hotkey:raise ReportError('Finalized UID/hotkey mapping is inconsistent')
-            identities[hotkey]={'uid':uid,'registration_block':q('BlockAtRegistration',[self.settings.netuid,uid])}
-        for miner in report['miners']:
-            if identities[miner['hotkey']]!={'uid':miner['uid'],'registration_block':miner['registration_block']}:
+            identity={'uid':uid,'registration_block':q('BlockAtRegistration',[self.settings.netuid,uid])}
+            if identity!={'uid':miner['uid'],'registration_block':miner['registration_block']}:
+                if platform_mode:
+                    excluded.append({'uid':miner['uid'],'reason':'registration_changed_at_finalized_head'})
+                    continue
                 raise ReportError('Finalized miner registration differs from report')
-        result=self.result if cached else score(report,identities)
-        if self.config.quality_evidence_path:
+            identities[hotkey]=identity;eligible.append(miner)
+        # Recompute after every finalized identity check; cached scores must not
+        # retain a miner that retired during this report's epoch.
+        scoring_report=report|{'miners':eligible} if platform_mode else report
+        result=score(scoring_report,identities)
+        preview=result
+        if self.config.reward_mode=='platform_json':
+            from .platform_rewards import load_candidates
+            preview=load_candidates(self,scoring_report,identities,result,snapshot)
+            result=result|{'platform_scoring':preview,'candidate_weights':preview['candidate_weights'],
+                'reward_eligible':preview['reward_eligible'],'reward_policy_version':preview['policy_version'],
+                'production_weight_gate':'validator_signed_platform_im'}
+            result=result|{'registration_filter':{'finalized_source_block':snapshot['source_block'],
+                'eligible_miners':len(eligible),'excluded_miners':excluded}}
+        elif self.config.quality_evidence_path:
             from .quality import load_candidates
-            result=result|{'quality_scoring':load_candidates(report,identities,self.config)}
-        result=result|{'submission_preview':weight_preview(result,chain,snapshot,self.settings)}
+            preview=load_candidates(report,identities,self.config)
+            result=result|{'quality_scoring':preview}
+        result=result|{'submission_preview':weight_preview(preview,chain,snapshot,self.settings,burn_bps=self.config.burn_bps)}
         result=result|{'finalized_source_block':snapshot['source_block'],'finalized_source_hash':snapshot['source_hash']}
         self.previous=report;self.result=result
         return result|{'status':'ready','cached':cached}

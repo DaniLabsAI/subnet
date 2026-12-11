@@ -1,4 +1,4 @@
-"""Fetch the configured branch, test a worker release and roll back on failed health.
+"""Fetch main, test a staged worker, activate, and roll back on failed health.
 
 Run as dani-deploy. This process has no signer key or signer source permissions.
 The root-owned activation helper accepts only an exact commit ID and controls
@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import fcntl
-import hashlib
 import io
 import json
 import os
@@ -23,7 +22,7 @@ import tomllib
 from .health import healthy
 from .monitor import load_state, save_state
 
-DEPENDENCIES = ['async-substrate-interface==1.6.4', 'bittensor-wallet==4.1.1', 'certifi==2026.10.23', 'aiohttp==3.14.5']
+DEPENDENCIES = ['bittensor==9.12.2', 'async-substrate-interface==1.6.4']
 
 
 class UpdateRejected(RuntimeError):
@@ -46,7 +45,6 @@ class Updater:
         self.releases = Path(config['releases'])
         self.state_path = config['state_file']
         self.state = load_state(self.state_path) or {'accepted': config['initial_commit'], 'rejected': []}
-        self.activated_at = None
         require_commit(self.state['accepted'])
 
     def prepare(self, sha):
@@ -74,9 +72,6 @@ class Updater:
         metadata = tomllib.loads((target / 'pyproject.toml').read_text())
         if metadata['project']['dependencies'] != DEPENDENCIES:
             raise UpdateRejected('Dependency changes require a separately reviewed base environment')
-        lock_hash = self.config.get('requirements_sha256')
-        if lock_hash and hashlib.sha256((target / 'requirements.lock').read_bytes()).hexdigest() != lock_hash:
-            raise UpdateRejected('Dependency lock changed and requires operator review')
         env = {**os.environ, 'PYTHONPATH': str(target / 'src'), 'PYTHONDONTWRITEBYTECODE': '1'}
         result = subprocess.run([self.config['python'], '-m', 'unittest', 'discover',
             '-s', str(target / 'tests'), '-v'], cwd=target, env=env,
@@ -91,11 +86,6 @@ class Updater:
         require_commit(sha)
         command(self.config['activate_command'] + [sha])
 
-    def activate_healthy(self, sha):
-        self.activated_at = datetime.now(timezone.utc)
-        self.activate(sha)
-        return self.await_health(sha)
-
     def await_health(self, sha):
         deadline = time.monotonic() + self.config.get('health_timeout_seconds', 120)
         while time.monotonic() < deadline:
@@ -103,7 +93,7 @@ class Updater:
                 state = load_state(self.config['worker_state'])
             except (OSError, ValueError):
                 state = None
-            if healthy(state, sha, mode=self.config.get('health_mode', 'burn'), since=self.activated_at):
+            if healthy(state, sha):
                 return True
             time.sleep(2)
         return False
@@ -116,17 +106,15 @@ class Updater:
 
     def once(self):
         # The config fixes this URL/ref; candidate code cannot supply fetch targets.
-        branch = self.config.get('branch')
-        if branch not in ('main', 'master'):
-            raise UpdateRejected('Configure exactly one of main or master')
-        remote_ref = f'refs/remotes/origin/{branch}'
+        if self.config.get('branch') != 'main':
+            raise UpdateRejected('Only the explicitly configured main branch is supported')
         if not self.cache.exists():
             command(['git', 'init', '--bare', str(self.cache)])
         try:
             command(['git', '--git-dir', str(self.cache), 'fetch', '--no-tags',
-                     self.config['repository'], f'refs/heads/{branch}:{remote_ref}'])
+                     self.config['repository'], 'refs/heads/main:refs/remotes/origin/main'])
             sha = command(['git', '--git-dir', str(self.cache), 'rev-parse',
-                           remote_ref]).stdout.decode().strip()
+                           'refs/remotes/origin/main']).stdout.decode().strip()
             require_commit(sha)
         except Exception as exc:
             return self.record({'status':'fetch_failed', 'error_type':type(exc).__name__,
@@ -144,15 +132,17 @@ class Updater:
             self.state['pending'] = sha
             save_state(self.state_path, self.state)
             activated = True
-            if not self.activate_healthy(sha):
+            self.activate(sha)
+            if not self.await_health(sha):
                 raise UpdateRejected('New release did not produce a fresh healthy poll')
         except Exception as exc:
-            if activated:
-                if not self.activate_healthy(previous):
-                    return self.record({'status':'rollback_needs_attention','failed_commit':sha,
-                                        'restored_commit':previous})
             self.state['rejected'].append(sha)
             self.state.pop('pending', None)
+            if activated:
+                self.activate(previous)
+                if not self.await_health(previous):
+                    return self.record({'status':'rollback_needs_attention','failed_commit':sha,
+                                        'restored_commit':previous})
             return self.record({'status':'rolled_back' if activated else 'rejected',
                 'failed_commit':sha,'running_release_preserved':previous,'error_type':type(exc).__name__})
         self.state['accepted'] = sha
@@ -160,15 +150,11 @@ class Updater:
         return self.record({'status':'updated','previous':previous,'commit':sha})
 
     def recover_interrupted(self):
-        failed = self.state.get('pending')
-        if not failed:
-            return
-        previous = self.state['accepted']
-        if not self.activate_healthy(previous):
-            raise UpdateRejected('The last accepted worker did not recover')
-        self.state.pop('pending')
-        self.state['rejected'].append(failed)
-        self.record({'status':'recovered_interrupted_update','restored_commit':previous})
+        if self.state.get('pending'):
+            failed = self.state.pop('pending')
+            self.activate(self.state['accepted'])
+            self.state['rejected'].append(failed)
+            self.record({'status':'recovered_interrupted_update','restored_commit':self.state['accepted']})
 
 
 def main():
@@ -178,23 +164,19 @@ def main():
     args = parser.parse_args()
     config = json.loads(Path(args.config).read_text())
     Path(config['lock_file']).parent.mkdir(parents=True, exist_ok=True)
-    with open(config['lock_file'], 'a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(json.dumps({'status':'check_in_progress'}), flush=True)
-            return 0
+    with open(config['lock_file'], 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         updater = Updater(config)
+        updater.recover_interrupted()
         while True:
             try:
-                updater.recover_interrupted()
-                result = updater.once()
+                updater.once()
             except Exception as exc:
-                result = updater.record({'status':'error','error_type':type(exc).__name__})
+                updater.record({'status':'error','error_type':type(exc).__name__})
             if args.once:
-                return 0 if result['status'] in ('updated', 'up_to_date') else 1
+                return
             time.sleep(config.get('interval_seconds',300))
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    main()

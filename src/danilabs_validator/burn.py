@@ -1,13 +1,14 @@
-"""Fixed 100% burn signer with an explicit policy and encrypted-key custody."""
+"""Policy-bound signer with encrypted-key custody and bounded qualification."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import secrets
+import time
 
 from .chain import FinalizedChain, unsigned_newtype, value
 from .config import LOCALNET_GENESIS, Settings
-from .custody import CustodyError, EncryptedHotkey, RUNTIME_CODE_HASHES, SignerPolicy
+from .custody import CustodyError, EncryptedHotkey, SignerPolicy
 from .monitor import assess, load_state, save_state
 
 
@@ -40,10 +41,6 @@ def preflight(snapshot, settings, previous=None, policy=None):
         raise BurnBlocked('Signing is disabled by operator policy')
     report = assess(snapshot, settings, previous, require_burn_row=False)
     reasons = list(report["burn_guard"]["blocked_reasons"])
-    if snapshot.get("runtime_spec_version") != policy.runtime_spec:
-        reasons.append("Runtime differs from the reviewed signing policy")
-    elif policy.runtime_spec in RUNTIME_CODE_HASHES and snapshot.get("runtime_code_hash") != RUNTIME_CODE_HASHES[policy.runtime_spec]:
-        reasons.append("Finalized WASM differs from the reviewed runtime code hash")
     if snapshot.get("weights_version") != policy.version_key:
         reasons.append("Weight version differs from the signing policy")
     self_weight = snapshot.get('owner',{}).get('uid') == snapshot.get('validator',{}).get('uid')
@@ -134,25 +131,30 @@ class BurnSigner:
         if s.get_block_hash(0) != self.settings.expected_genesis:
             raise BurnBlocked("Genesis changed before signing")
         n, uid, version = self.settings.netuid, fresh['owner']['uid'], self.policy.version_key
+        from .qualification_allocation import row
+        pending = self.state.get('pending', {})
+        uids, weights = row(self, fresh, pending=pending if function != 'set_weights' else None)
+        if not uids:
+            raise BurnBlocked('Reward report unavailable before signing')
         if function == 'set_weights':
             allowed = self.settings.weight_submission_mode == 'plain' and params == {
-                'netuid':n, 'dests':[uid], 'weights':[65535], 'version_key':version}
+                'netuid':n, 'dests':uids, 'weights':weights, 'version_key':version}
         elif function == 'reveal_weights':
             pending = self.state.get('pending',{})
             allowed = self.settings.weight_submission_mode == 'legacy-commit-reveal' and params == {
-                'netuid':n, 'uids':[uid], 'values':[65535], 'salt':pending.get('salt'), 'version_key':version}
+                'netuid':n, 'uids':uids, 'values':weights, 'salt':pending.get('salt'), 'version_key':version}
         elif function == 'commit_weights':
             pending = self.state.get('pending',{})
             from .weights import generate_weight_hash
             expected_hash = generate_weight_hash(address=self.settings.validator_hotkey, netuid=n,
-                uids=[uid],values=[65535],salt=pending.get('salt',[]),version_key=version)
+                uids=uids,values=weights,salt=pending.get('salt',[]),version_key=version)
             allowed = (self.settings.weight_submission_mode == 'legacy-commit-reveal'
                 and pending.get('commit_hash') == expected_hash
                 and params == {'netuid':n,'commit_hash':expected_hash})
         else:
             allowed = False
         if not allowed:
-            raise BurnBlocked('Only the policy-bound 100% burn transaction is permitted')
+            raise BurnBlocked('Only the policy-bound weight transaction is permitted')
         nonce = s.rpc_request('system_accountNextIndex',[self.settings.validator_hotkey])['result']
         if isinstance(nonce,str):nonce=int(nonce,16)
         if type(nonce) is not int or nonce < 0:
@@ -184,16 +186,47 @@ class BurnSigner:
         owner = snapshot["owner"]
         validator = snapshot["validator"]
         n = self.settings.netuid
-        row_ok = report["burn_guard"]["validator_row_100_percent_to_owner"] is True
+        from .qualification_allocation import row, matches
+        uids, weights = row(self, snapshot)
+        row_ok = matches(snapshot, uids, weights)
+        verified_uids, verified_values = uids, weights
+        allocation = self.policy.qualification_allocation
+        if allocation and allocation['start_at'] <= int(time.time()) < allocation['restore_by']:
+            candidate = {'uids': [owner['uid'], allocation['uid']], 'values': [58982, 6553],
+                         'allocation': allocation}
+            try:
+                allowed_uids, allowed_values = row(self, snapshot, pending=candidate, for_status=True)
+                if matches(snapshot, allowed_uids, allowed_values):
+                    verified_uids, verified_values = allowed_uids, allowed_values
+            except CustodyError:
+                pass
         common = {"network": self.settings.network, "genesis": self.settings.expected_genesis, "netuid": n,
                   "owner_uid": owner["uid"], "validator_uid": validator["uid"],
                   "finalized_source_block": snapshot["source_block"],
-                  "row_100_percent_to_owner": row_ok,
+                  "row_100_percent_to_owner": report['burn_guard']['validator_row_100_percent_to_owner'],
+                  "desired_uids": uids, "desired_values": weights,
+                  "policy_row_verified": matches(snapshot, verified_uids, verified_values),
+                  "verified_uids": verified_uids, "verified_values": verified_values,
+                  "reward_policy": getattr(self, 'reward_status', None),
                   "last_transaction": self.state.get("last_transaction"), **self.key_status()}
         if not self.keys.is_unlocked:
             return {**common,'status':'locked'}
         pending = self.state.get("pending")
+        if (pending and pending.get('allocation') and self.policy.qualification_allocation
+                and int(time.time()) >= self.policy.qualification_allocation['stop_at']):
+            self.state['abandoned_qualification_pending'] = self.state.pop('pending')
+            self.persist(snapshot)
+            return {**common, 'status': 'expired_commit', 'retry_next_poll': True}
         if pending:
+            try:
+                pending_uids, pending_weights = row(self, snapshot, pending=pending)
+            except CustodyError as exc:
+                if str(exc) not in ('Qualification miner registration changed',
+                                    'Reward miner registration changed', 'Reward allocation policy changed'):
+                    raise
+                self.state['abandoned_qualification_pending'] = self.state.pop('pending')
+                self.persist(snapshot)
+                return {**common, 'status': 'expired_commit', 'retry_next_poll': True}
             if pending.get('version_key',0) != self.policy.version_key or pending.get('genesis',self.settings.expected_genesis) != self.settings.expected_genesis:
                 raise BurnBlocked('Saved commit requires review after a policy/network change')
             expected = [n, owner["hotkey"], owner["uid"], owner["registration_block"],
@@ -203,10 +236,10 @@ class BurnSigner:
             commits = value(self.chain.substrate.query(
                 "SubtensorModule", "WeightCommits", [n, validator["hotkey"]],
                 block_hash=snapshot["source_hash"])) or []
-            matches = [x for x in commits if commitment_hex(x[0]) == pending["commit_hash"]]
-            match = next((x for x in matches
+            matching_commits = [x for x in commits if commitment_hex(x[0]) == pending["commit_hash"]]
+            match = next((x for x in matching_commits
                           if x[1] + snapshot['reveal_period_epochs'] >= snapshot['epoch_index']),
-                         matches[-1] if matches else None)
+                         matching_commits[-1] if matching_commits else None)
             if match:
                 target_epoch = match[1] + snapshot["reveal_period_epochs"]
                 epoch = snapshot["epoch_index"]
@@ -218,14 +251,14 @@ class BurnSigner:
                     self.persist(snapshot)
                     return {**common, "status": "expired_commit", "retry_next_poll": True}
                 transaction = self.submit("reveal_weights", {
-                    "netuid": n, "uids": [owner["uid"]], "values": [65535],
+                    "netuid": n, "uids": pending_uids, "values": pending_weights,
                     "salt": pending["salt"], "version_key": self.policy.version_key}, snapshot)
                 self.state.pop("pending")
                 self.persist(snapshot)
                 return {**common, "status": "revealed", "transaction": transaction}
             # A finalized row plus advanced last_update can resolve a reveal whose
             # final receipt was lost during a restart, without changing identity.
-            if row_ok and validator["last_update"] > pending["prepared_block"]:
+            if matches(snapshot, pending_uids, pending_weights) and validator["last_update"] > pending["prepared_block"]:
                 self.state.pop("pending")
                 self.persist(snapshot)
                 return {**common, "status": "maintained", "recovered_after_restart": True}
@@ -237,6 +270,8 @@ class BurnSigner:
                 "netuid": n, "commit_hash": pending["commit_hash"]}, snapshot)
             return {**common, "status": "committed", "transaction": transaction}
 
+        if not uids:
+            return {**common, 'status': 'verification_unavailable', 'retry_next_poll': True}
         age = snapshot["source_block"] - validator["last_update"]
         refresh = min(self.policy.refresh_blocks, max(4, snapshot["activity_cutoff"] // 2))
         if row_ok and age < refresh:
@@ -244,19 +279,24 @@ class BurnSigner:
         if age <= snapshot["weights_rate_limit"]:
             return {**common, "status": "rate_limited"}
         if self.settings.weight_submission_mode == "plain":
-            transaction = self.submit("set_weights", {"netuid": n, "dests": [owner["uid"]],
-                                      "weights": [65535], "version_key": self.policy.version_key}, snapshot)
+            transaction = self.submit("set_weights", {"netuid": n, "dests": uids,
+                                      "weights": weights, "version_key": self.policy.version_key}, snapshot)
             return {**common, "status": "submitted", "transaction": transaction}
 
         from .weights import generate_weight_hash
         salt = [secrets.randbelow(65536) for _ in range(32)]
         commit_hash = generate_weight_hash(address=validator["hotkey"], netuid=n,
-            uids=[owner["uid"]], values=[65535], salt=salt, version_key=self.policy.version_key)
+            uids=uids, values=weights, salt=salt, version_key=self.policy.version_key)
         self.state["pending"] = {"identity": [n, owner["hotkey"], owner["uid"],
             owner["registration_block"], validator["hotkey"], validator["registration_block"]],
             "salt": salt, "commit_hash": commit_hash, 'version_key':self.policy.version_key,
             'genesis':self.settings.expected_genesis,
             "prepared_block": snapshot["source_block"], "last_attempt_block": snapshot["source_block"]}
+        if getattr(self, 'reward_allocation', None) is not None:
+            self.state['pending'].update(uids=uids, values=weights, reward_allocation=self.reward_allocation)
+        elif len(uids) > 1:
+            self.state['pending'].update(uids=uids, values=weights,
+                                         allocation=self.policy.qualification_allocation)
         # Persist the salt BEFORE broadcast; worker updates cannot lose it.
         self.persist(snapshot)
         transaction = self.submit("commit_weights", {"netuid": n, "commit_hash": commit_hash}, snapshot)
