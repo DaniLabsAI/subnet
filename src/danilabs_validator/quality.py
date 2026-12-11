@@ -8,11 +8,12 @@ from statistics import median
 
 from bittensor_wallet import Keypair
 
-from .reports import MAX_BYTES, MAX_DECODE_TPS_MILLI, METRICS, MODEL_POLICY, ReportError, integer, score, strict_json
+from .reports import MAX_BYTES, METRICS, MODEL_POLICY, ReportError, integer, score, strict_json
 
 SCHEMA = 'danilabs.independent-quality.v1'
+QUARANTINE_SCHEMA = 'danilabs.independent-quality.v2'
 MIN_SAMPLES_PER_MINER = 5
-MIN_MINERS_PER_COHORT = 2
+MIN_MINERS_PER_COHORT = 1
 
 
 def load_candidates(report, identities, config):
@@ -41,9 +42,43 @@ def _workload(prompt, completion):
     output_class = 'o_le_128' if completion <= 128 else 'o_le_1024' if completion <= 1024 else 'o_gt_1024'
     return f'{input_class}/{output_class}'
 
+def verified_exclusions(evidence, miners, window_end):
+    """Replay the minimum corroboration gate on the signed verifier's case evidence."""
+    cases = evidence.get('exclusions', [])
+    if not isinstance(cases, list) or len(cases) > len(miners):
+        raise ReportError('Invalid independent exclusion list')
+    excluded, seen_requests = set(), set()
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {'uid','registration_block','case_id','decided_at','checks'}:
+            raise ReportError('Invalid independent exclusion fields')
+        uid = integer(case['uid'], 65535)
+        checks = case['checks']
+        if (uid in excluded or uid not in miners
+                or integer(case['registration_block']) != miners[uid]['registration_block']
+                or not 0 < integer(case['decided_at']) <= window_end
+                or not isinstance(case['case_id'], str) or not re.fullmatch(r'[a-zA-Z0-9_-]{8,100}', case['case_id'])
+                or not isinstance(checks, list) or not 20 <= len(checks) <= 50):
+            raise ReportError('Independent exclusion does not bind the epoch and registration')
+        failed_peers = []
+        for check in checks:
+            if not isinstance(check, dict) or set(check) != {'request_id','peer_identity','passed'}:
+                raise ReportError('Invalid independent exclusion check')
+            rid, peer = check['request_id'], check['peer_identity']
+            if (not isinstance(rid, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{8,100}', rid)
+                    or rid in seen_requests or not isinstance(peer, str) or not re.fullmatch('[a-f0-9]{64}', peer)
+                    or type(check['passed']) is not bool):
+                raise ReportError('Invalid or duplicate independent exclusion check')
+            seen_requests.add(rid)
+            if not check['passed']:
+                failed_peers.append(peer)
+        if len(failed_peers) * 5 < len(checks) or len(set(failed_peers)) < 2:
+            raise ReportError('Independent exclusion lacks corroborated failures')
+        excluded.add(uid)
+    return excluded
+
 
 def qualified_candidates(report, identities, body, signature, *, verifier_key, report_key):
-    """Compute a separate dry-run candidate vector from a pinned verifier's evidence.
+    """Compute qualified candidate weights from a pinned verifier's evidence.
 
     The verifier is responsible for independent token measurement and correctness
     evaluation. A miner-signed or report-publisher-signed claim cannot authorize
@@ -60,14 +95,18 @@ def qualified_candidates(report, identities, body, signature, *, verifier_key, r
     if not valid:
         raise ReportError('Invalid independent verifier signature')
     evidence = strict_json(body)
-    if (not isinstance(evidence, dict) or set(evidence) != {'schema','report_sha256','samples'}
-            or evidence['schema'] != SCHEMA or evidence['report_sha256'] != report['report_sha256']
+    formats = {SCHEMA: {'schema','report_sha256','samples'},
+               QUARANTINE_SCHEMA: {'schema','report_sha256','samples','exclusions'}}
+    if (not isinstance(evidence, dict) or not isinstance(evidence.get('schema'), str)
+            or set(evidence) != formats.get(evidence['schema'])
+            or evidence['report_sha256'] != report['report_sha256']
             or not isinstance(evidence['samples'], list) or len(evidence['samples']) > 10000):
         raise ReportError('Independent evidence does not match the signed report')
 
     # Validate finalized miner identities and the report's normal score contract first.
     score(report, identities)
     miners = {m['uid']:m for m in report['miners']}
+    excluded = verified_exclusions(evidence, miners, report['window_end'])
     seen = set()
     attempts = defaultdict(int)
     failures = defaultdict(int)
@@ -86,20 +125,18 @@ def qualified_candidates(report, identities, body, signature, *, verifier_key, r
                 or type(row['token_count_verified']) is not bool or type(row['correctness_verified']) is not bool):
             raise ReportError('Sample identity, scope or verification status is invalid')
         seen.add(rid)
+        if uid in excluded:
+            continue
         attempts[uid] += 1
         if not (row['token_count_verified'] and row['correctness_verified']):
             failures[uid] += 1
             continue
+        context = MODEL_POLICY[model]['context']
         prompt, output, ttft, decode = (integer(row[key], limit) for key,limit in (
-            ('input_tokens',131072),('output_tokens',131072),('ttft_ms',3600000),('decode_ms',3600000)))
-        if prompt+output > 131072 or not prompt:
+            ('input_tokens',context),('output_tokens',context),('ttft_ms',3600000),('decode_ms',3600000)))
+        if prompt+output > context or not prompt:
             raise ReportError('Independent token count is outside model limits')
-        # A decode rate outside the score contract, such as buffered tokens sent
-        # in one burst, is not valid decode timing. Like a short success, it
-        # counts toward reliability but stays out of throughput cohorts, so one
-        # miner's timing cannot void the audited vector for every miner.
-        if (output < 2 or not decode
-                or not decode <= (output-1)*1_000_000 <= MAX_DECODE_TPS_MILLI*decode):
+        if output < 2 or not decode:
             continue
         groups[model,_workload(prompt,output),uid].append((prompt,output,ttft,decode))
 
@@ -128,6 +165,8 @@ def qualified_candidates(report, identities, body, signature, *, verifier_key, r
                                      'invalid_completed_requests':completed-valid,'models':cohorts})
     result = score(report | {'metrics_version':METRICS,'miners':audited}, identities)
     return {'candidate_weights':result['candidate_weights'],'scores':result['scores'],
-            'mode':'independent_quality_dry_run','minimum_samples_per_miner':MIN_SAMPLES_PER_MINER,
+            'mode':'independent_quality','minimum_samples_per_miner':MIN_SAMPLES_PER_MINER,
             'minimum_miners_per_cohort':MIN_MINERS_PER_COHORT,'audited_samples':len(seen),
-            'chain_writes':False,'weights_submitted':False,'reward_eligible':False}
+            'chain_writes':False,'weights_submitted':False,
+            'reward_eligible':bool(result['candidate_weights'])} | (
+                {'excluded_miner_uids': sorted(excluded)} if evidence['schema'] == QUARANTINE_SCHEMA else {})
