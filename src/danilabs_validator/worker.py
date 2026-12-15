@@ -11,6 +11,36 @@ import time
 from .chain import FinalizedChain
 from .monitor import assess, load_state, save_state
 
+SIGNER_RUNNING = ('maintained', 'submitted', 'committed', 'revealed', 'pending', 'rate_limited')
+
+
+def assess_signer(snapshot, settings, previous, signer):
+    """Check worker health separately from the next desired reward vector.
+
+    The root signer validates report provenance, identities and allocation before
+    every write. Fresh qualified maintenance can legitimately span multiple
+    epochs while the chain still holds its previous vector. Exact row and payout
+    observations remain separate evidence; this never authorizes a transaction.
+    """
+    from .qualification_allocation import matches
+    exact = (signer.get('policy_row_verified') is True
+             and matches(snapshot, signer.get('verified_uids', []), signer.get('verified_values', [])))
+    fresh = False
+    try:
+        age = (dt.datetime.now(dt.timezone.utc)
+               - dt.datetime.fromisoformat(signer['updated_at'])).total_seconds()
+        fresh = 0 <= age <= 180
+    except (KeyError, TypeError, ValueError):
+        pass
+    qualified = (fresh and signer.get('status') in SIGNER_RUNNING
+                 and signer.get('key_locked') is False
+                 and signer.get('emergency_locked') is False
+                 and signer.get('network') == settings.network
+                 and signer.get('genesis') == settings.expected_genesis
+                 and signer.get('netuid') == settings.netuid
+                 and (signer.get('reward_policy') or {}).get('status') == 'qualified')
+    return assess(snapshot, settings, previous, require_burn_row=not (exact or qualified))
+
 
 def request_burn(path):
     with socket.socket(socket.AF_UNIX) as client:
@@ -38,11 +68,11 @@ def run(settings, socket_path, count=0, reports_config='/etc/danilabs/validator-
             snapshot = chain.snapshot()
             result.update(snapshot=snapshot, status='waiting')
             if socket_path is not None:
-                report = assess(snapshot, settings, previous)
                 # The signer reads finalized state and checks its own policy.
                 signer = request_burn(socket_path)
+                report = assess_signer(snapshot, settings, previous, signer)
                 result.update(status='healthy' if report['burn_guard']['checks_passed']
-                              and signer.get('status') in ('maintained','submitted','committed','revealed','pending','rate_limited') else 'waiting',
+                              and signer.get('status') in SIGNER_RUNNING else 'waiting',
                               burn_guard=report['burn_guard'], signer=signer,
                               last_epoch_100_percent_miner_burn_verified=report['last_epoch_100_percent_miner_burn_verified'])
             try:
