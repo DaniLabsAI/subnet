@@ -26,3 +26,16 @@ class ModelEligibilityTests(unittest.TestCase):
         assert not weights(registration_block=13)
         row['completed_requests'] = 0
         assert not weights()
+
+    def test_video_without_token_benchmark_earns_completed_service_credit(self):
+        from test_reports import validated, IDENTITY
+        from danilabs_validator.reports import score
+
+        report = validated()
+        miner = report['miners'][0]
+        miner.update(completed_requests=1, invalid_completed_requests=1,
+                     valid_samples=0, models=[])
+        fleet = dict(observed_at=1, miners=[dict(miner, model_id='Wan-AI/Wan2.2-S2V-14B',
+                     reward_approved=True, paused=False, restricted=False)])
+        result = judge(report, score(report, IDENTITY), fleet, 14)
+        self.assertEqual(result['candidate_weights'], [[miner['uid'], 65535]])
