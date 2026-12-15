@@ -9,7 +9,6 @@ MIN_HISTORY=5
 MIN_WORK_SAMPLES=5
 AVAILABILITY_SHARE=.20
 POLICY='platform-im-v4-approved-completed-service'
-REWARD_MODELS={'zai-org/GLM-5.3-Flash','MiniMaxAI/MiniMax-H3','Lightricks/LTX-2.5'}
 
 def verify_fleet(body,headers,public_key,settings,report,identities,now=None):
     if len(body)>MAX_BYTES:raise ReportError('Fleet evidence exceeds size limit')
@@ -60,7 +59,7 @@ def normalize(shares):
 
 def judge(report,base,fleet,owner_uid):
     # Delivery and availability are measured over the signed epoch, before scoring.
-    eligible={m['uid']:m for m in fleet['miners'] if m['reward_approved'] and m['model_id'] in REWARD_MODELS
+    eligible={m['uid']:m for m in fleet['miners'] if m['reward_approved'] and m['model_id'].strip()
               and not m['paused'] and not m['restricted'] and m['uid']!=owner_uid}
     stats={m['uid']:m for m in report['miners']}
     scored={m['uid']:m for m in base['scores']}
