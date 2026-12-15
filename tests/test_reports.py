@@ -82,7 +82,8 @@ class ReportTests(unittest.TestCase):
         extra=rows[0] | {'request_id':'singleton','input_tokens':2000}
         self.assertEqual(run(rows+[extra])['candidate_weights'],baseline['candidate_weights'])
         for key in ('token_count_verified','correctness_verified'):
-            self.assertEqual(run(rows[:-1]+[rows[-1] | {key:False}])['candidate_weights'],[])
+            self.assertEqual(run(rows[:-1]+[rows[-1] | {key:False}])['candidate_weights'],[[58,65535]])
+            self.assertEqual(run([r | {key:False} for r in rows])['candidate_weights'],[])
         with self.assertRaises(ReportError): run(rows+[rows[0]])
         with self.assertRaises(ReportError): run(rows,PUBLIC.hex())
         with tempfile.TemporaryDirectory() as temporary:
@@ -174,7 +175,7 @@ class ReportTests(unittest.TestCase):
     def test_terminal_success_reliability_excludes_only_decode_sample_not_delivery(self):
         d=validated();d['miners'][0].update(completed_requests=6,invalid_completed_requests=1)
         result=score(d,IDENTITY)
-        self.assertEqual(result['policy_version'],'performance-v4-terminal-success-reliability-tps50-ttft35-reliability10-ping5')
+        self.assertEqual(result['policy_version'],'performance-v5-multimodel-terminal-success-tps50-ttft35-reliability10-ping5')
         self.assertEqual(result['scores'][0]['completion_reliability'],1.0)
         self.assertEqual(result['scores'][0]['valid_samples'],5)
         self.assertEqual(result['candidate_weights'],[[58,65535]])

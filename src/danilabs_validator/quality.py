@@ -9,7 +9,7 @@ from statistics import median
 
 from bittensor_wallet import Keypair
 
-from .reports import MAX_BYTES, METRICS, MODEL_POLICY, ReportError, integer, score, strict_json
+from .reports import MAX_BYTES, MAX_DECODE_TPS_MILLI, METRICS, MODEL_POLICY, ReportError, integer, score, strict_json
 
 SCHEMA = 'danilabs.independent-quality.v1'
 QUARANTINE_SCHEMA = 'danilabs.independent-quality.v2'
@@ -147,7 +147,9 @@ def qualified_candidates(report, identities, body, signature, *, verifier_key, r
             ('input_tokens',context),('output_tokens',context),('ttft_ms',3600000),('decode_ms',3600000)))
         if prompt+output > context or not prompt:
             raise ReportError('Independent token count is outside model limits')
-        if output < 2 or not decode:
+        # Buffered bursts still count toward reliability, but cannot measure decode speed.
+        if (output < 2 or not decode
+                or not decode <= (output-1)*1_000_000 <= MAX_DECODE_TPS_MILLI*decode):
             continue
         groups[model,_workload(prompt,output),uid].append((prompt,output,ttft,decode))
 
