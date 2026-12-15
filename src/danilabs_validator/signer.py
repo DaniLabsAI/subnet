@@ -10,7 +10,6 @@ import socket
 import socketserver
 import struct
 import threading
-import time
 import datetime as dt
 
 from .burn import BurnBlocked, BurnSigner
@@ -19,7 +18,7 @@ from .custody import CustodyError, load_policy
 from .recovery_guard import Inhibit
 
 
-def control(signer, request, peer_uid, worker_uid, operation_lock):
+def control(signer, request, peer_uid, worker_uid, operation_lock, wake=None):
     if peer_uid not in (0, os.geteuid(), worker_uid):
         raise BurnBlocked('Peer UID is not authorized')
     action = request.get('action') if isinstance(request,dict) else None
@@ -30,6 +29,8 @@ def control(signer, request, peer_uid, worker_uid, operation_lock):
     if action == 'unlock' and set(request) == {'action','password'}:
         with operation_lock:
             signer.unlock(request['password'])
+        if wake is not None:
+            wake.set()
         return {'status':'unlocked', **signer.key_status()}
     if action == 'lock' and request == {'action':'lock'}:
         with operation_lock:
@@ -55,10 +56,12 @@ def main():
     latest = {"status": "starting"}
     lock = threading.Lock()
     operation_lock = threading.RLock()
+    wake = threading.Event()
 
     def maintain_forever():
         nonlocal latest
         while True:
+            wake.clear()
             try:
                 with operation_lock:
                     result = signer.maintain()
@@ -69,7 +72,7 @@ def main():
             with lock:
                 latest = result
             print(json.dumps(result, sort_keys=True), flush=True)
-            time.sleep(signer.settings.poll_seconds)
+            wake.wait(signer.settings.poll_seconds)
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -82,7 +85,7 @@ def main():
                 raw = self.rfile.readline(8193)
                 if len(raw) > 8192:
                     raise BurnBlocked('Request too large')
-                result = control(signer,json.loads(raw),uid,allowed_uid,operation_lock)
+                result = control(signer,json.loads(raw),uid,allowed_uid,operation_lock,wake)
                 public_status = result is None
                 if public_status:
                     with lock:

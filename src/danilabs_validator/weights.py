@@ -4,6 +4,34 @@ import hashlib
 from bittensor_wallet import Keypair
 
 
+def allocate_miner_weights(candidates, owner_uid, burn_bps):
+    """Apply the burn allocation to a normalized qualified-miner vector."""
+    unsigned(owner_uid, 2)
+    if type(burn_bps) is not int or not 0 <= burn_bps <= 10000:
+        raise ValueError('Invalid burn basis points')
+    seen = set()
+    for uid, weight in candidates:
+        unsigned(uid, 2)
+        unsigned(weight, 2)
+        if uid == owner_uid or uid in seen or not weight:
+            raise ValueError('Invalid qualified miner vector')
+        seen.add(uid)
+    if not candidates:
+        return [[owner_uid, 65535]]
+    if sum(weight for _, weight in candidates) != 65535:
+        raise ValueError('Qualified miner weights must sum to 65535')
+    owner_weight = (65535 * burn_bps + 5000) // 10000
+    budget = 65535 - owner_weight
+    values, remainders = {}, []
+    for uid, weight in candidates:
+        values[uid], remainder = divmod(weight * budget, 65535)
+        remainders.append((-remainder, uid))
+    for _, uid in sorted(remainders)[:budget-sum(values.values())]:
+        values[uid] += 1
+    return ([[owner_uid, owner_weight]] if owner_weight else []) + [
+        [uid, values[uid]] for uid in sorted(values) if values[uid]]
+
+
 def unsigned(value, width):
     if type(value) is not int or not 0 <= value < 1 << (width * 8):
         raise ValueError('Weight commitment integer is out of range')

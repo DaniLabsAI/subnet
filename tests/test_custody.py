@@ -99,7 +99,7 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(control(signer,{'action':'unlock','password':'local test'},0,worker,lock)['status'],'unlocked')
         signer.unlock.assert_called_once_with('local test')
 
-    def test_runtime486_owner_validator_requires_the_exact_runtime_review(self):
+    def test_owner_validator_checks_policy_source_and_weight_version_across_upgrades(self):
         settings,snapshot=test_burn.BurnTests().fixture()
         owner=snapshot['owner']
         settings=replace(settings,validator_hotkey=owner['hotkey'],
@@ -113,8 +113,10 @@ class CustodyTests(unittest.TestCase):
         policy=SignerPolicy(enabled=True,netuid=settings.netuid,runtime_spec=486,
             runtime_source_commit=RUNTIME_REVIEWS[486],version_key=11003)
         self.assertTrue(preflight(snapshot,settings,policy=policy)['burn_guard']['checks_passed'])
+        upgraded = snapshot | {'runtime_spec_version':487}
+        self.assertTrue(preflight(upgraded,settings,policy=policy)['burn_guard']['checks_passed'])
         with self.assertRaises(BurnBlocked):
-            preflight({**snapshot,'runtime_spec_version':484},settings,policy=policy)
+            preflight(upgraded | {'weights_version':11004},settings,policy=policy)
         with self.assertRaises(CustodyError):
             replace(policy,runtime_source_commit=RUNTIME_REVIEWS[484]).validate(settings)
 

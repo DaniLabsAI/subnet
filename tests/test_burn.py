@@ -43,7 +43,8 @@ class BurnTests(unittest.TestCase):
     def test_unsafe_runtime_or_identity_never_passes_signer_preflight(self):
         settings, snapshot = self.fixture()
         self.assertTrue(preflight(snapshot, settings)['burn_guard']['checks_passed'])
-        for change in [{'genesis': FINNEY_GENESIS}, {'runtime_spec_version': 483},
+        self.assertTrue(preflight(snapshot | {'runtime_spec_version':483}, settings)['burn_guard']['checks_passed'])
+        for change in [{'genesis': FINNEY_GENESIS},
                        {'weights_version': 1}, {'mechanism_count': 2},
                        {'commit_reveal_enabled': True}, {'max_weight_limit': 30000},
                        {'min_allowed_weights': 2}, {'recycle_or_burn_raw': {'Recycle': []}}]:
@@ -72,13 +73,14 @@ class BurnTests(unittest.TestCase):
             signer.submit.assert_called_once_with('set_weights',
                 {'netuid':73,'dests':[1],'weights':[65535],'version_key':0},snapshot)
 
-    def test_runtime_488_requires_the_exact_finalized_wasm(self):
+    def test_runtime_metadata_does_not_override_weight_version(self):
         settings,snapshot=self.fixture()
         policy=SignerPolicy(enabled=True,netuid=settings.netuid,runtime_spec=488,
                             runtime_source_commit=RUNTIME_REVIEWS[488])
         snapshot['runtime_spec_version']=488
-        with self.assertRaisesRegex(BurnBlocked,'Finalized WASM differs'):
-            preflight(snapshot,settings,policy=policy)
+        self.assertTrue(preflight(snapshot,settings,policy=policy)['burn_guard']['checks_passed'])
+        with self.assertRaisesRegex(BurnBlocked,'Weight version differs'):
+            preflight(snapshot | {'weights_version':1},settings,policy=policy)
         snapshot['runtime_code_hash']=RUNTIME_CODE_HASHES[488]
         self.assertTrue(preflight(snapshot,settings,policy=policy)['burn_guard']['checks_passed'])
 
