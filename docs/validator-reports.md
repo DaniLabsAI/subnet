@@ -61,3 +61,18 @@ Reports contain aggregate measurements. Gateway timing is observed at the
 gateway, and token counts come from the serving runtime. The report signature
 authenticates the published measurements. Independent token and correctness
 checks provide separate evidence about execution.
+
+## Platform IM v5
+
+After the configured burn, eligible miners share 20% by availability and 80% by delivered work. The signed report supplies GLM output tokens and video track milliseconds. Input tokens, download URLs and wall-clock render time add no work credit.
+
+| Short edge | Units per delivered second |
+| --- | ---: |
+| 416p | 1,000 |
+| 720p | 4,000 |
+| 768p | 5,000 |
+| 1080p | 10,000 |
+
+For example, five seconds at 720p and 20,000 GLM output tokens each receive half the work pool. Each video miner gets its own measured share. GLM miners split their combined share by the existing matched quality scores, or relative availability when no cohorts match. Only work for the current approved model counts. Without measured video the prior cohort and readiness rules apply.
+
+The signature authenticates the platform measurements. Container metadata and runtime token counts do not prove execution. Deploy the matching worker and signer together before enabling the new measurements. This policy leaves registration checks, the burn setting and pending commitments unchanged.
