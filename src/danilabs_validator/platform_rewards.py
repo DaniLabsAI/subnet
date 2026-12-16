@@ -6,9 +6,9 @@ from bittensor_wallet import Keypair
 from .reports import MAX_BYTES,ReportError,integer,strict_json
 
 MIN_HISTORY=5
-MIN_WORK_SAMPLES=5
 AVAILABILITY_SHARE=.20
-POLICY='platform-im-v4-approved-completed-service'
+POLICY='platform-im-v5-video-output'
+VIDEO_UNITS_PER_SECOND=4500
 
 def verify_fleet(body,headers,public_key,settings,report,identities,now=None):
     if len(body)>MAX_BYTES:raise ReportError('Fleet evidence exceeds size limit')
@@ -57,13 +57,25 @@ def normalize(shares):
     for uid in sorted(units,key=lambda uid:(-(exact[uid]-units[uid]),uid))[:65535-sum(units.values())]:units[uid]+=1
     return [[uid,units[uid]] for uid in sorted(units) if units[uid]]
 
+def output_units(row, model):
+    videos=integer(row.get('non_autoregressive_completed_requests',0),row['completed_requests'])
+    tokens=row.get('output_tokens_by_model',{})
+    durations=row.get('video_ms_by_model',{})
+    if not isinstance(tokens,dict) or not isinstance(durations,dict) or tokens.keys() & durations.keys():
+        raise ReportError('Invalid output measurements')
+    if (sum(map(integer,tokens.values()))>1048576*(row['completed_requests']-videos)
+            or sum(map(integer,durations.values()))>60000*videos):
+        raise ReportError('Output exceeds completed requests')
+    return tokens.get(model,0)+durations.get(model,0)*VIDEO_UNITS_PER_SECOND/1000
+
+
 def judge(report,base,fleet,owner_uid):
     # Delivery and availability are measured over the signed epoch, before scoring.
     eligible={m['uid']:m for m in fleet['miners'] if m['reward_approved'] and m['model_id'].strip()
               and not m['paused'] and not m['restricted'] and m['uid']!=owner_uid}
     stats={m['uid']:m for m in report['miners']}
     scored={m['uid']:m for m in base['scores']}
-    ready={};work={};details=[];cohorts={}
+    ready={};work={};details=[]
     for uid,current in sorted(eligible.items()):
         row=stats.get(uid)
         if (not row or (row['hotkey'],row['registration_block'])!=(current['hotkey'],current['registration_block'])
@@ -75,34 +87,22 @@ def judge(report,base,fleet,owner_uid):
         availability=fraction*reliability*(.95+.05*ping)
         if availability<=0:continue
         ready[uid]=availability
-        # Equal cohort budgets avoid paying more merely because a miner
-        # reports extra output tokens in one otherwise empty cohort.
-        parts=[c for c in history['cohorts'] if c['samples']>=MIN_WORK_SAMPLES
-               and c['model_id']==current['model_id']]
-        for part in parts:
-            cohorts.setdefault((part['model_id'],part['workload']),[]).append((uid,part['raw_score']))
+        work[uid]=output_units(row,current['model_id'])
         details.append({'uid':uid,'availability_score':availability,
                         'ready_fraction':fraction,'ping_ms':history['ping_ms'],
-                        'work_samples':sum(c['samples'] for c in parts)})
-    # Normalize competitors within each workload before combining workloads.
-    # Reported token volume must never determine a cohort's reward budget.
-    minimum_competitors=min(2,len(ready))
-    matched=[rows for rows in cohorts.values() if len(rows)>=minimum_competitors]
-    for rows in matched:
-        total=sum(value for _,value in rows)
-        if total:
-            for uid,value in rows:work[uid]=work.get(uid,0)+value/total/len(matched)
-    for detail in details:detail['work_share']=work.get(detail['uid'],0)
-    if work and sum(work.values())>0:
-        a,w=sum(ready.values()),sum(work.values())
-        shares={uid:AVAILABILITY_SHARE*v/a+(1-AVAILABILITY_SHARE)*work.get(uid,0)/w for uid,v in ready.items()}
-        basis='service_quality_and_readiness'
+                        'output_units':work[uid]})
+    w=sum(work.values())
+    for detail in details:
+        detail['work_share']=detail['output_units']/w if w else 0
+    if w:
+        a=sum(ready.values())
+        shares={uid:AVAILABILITY_SHARE*v/a+(1-AVAILABILITY_SHARE)*work[uid]/w for uid,v in ready.items()}
+        basis='delivered_output'
     else:shares=ready;basis='completed_service_readiness'
     candidates=normalize(shares)
     return {'mode':'platform_im','policy_version':POLICY,'basis':basis,'scores':details,
         'candidate_weights':candidates,'reward_eligible':bool(candidates),'eligible_ready_miners':len(ready),
-        'minimum_history_samples':MIN_HISTORY,'minimum_work_samples':MIN_WORK_SAMPLES,
-        'minimum_miners_per_work_cohort':minimum_competitors,
+        'minimum_history_samples':MIN_HISTORY,
         'availability_share_with_work':AVAILABILITY_SHARE,'platform_fleet_observed_at':fleet['observed_at'],
         'verification_scope':'publisher_signature_finalized_identity_freshness_and_metric_bounds',
         'execution_proof':'unattested','chain_writes':False,'weights_submitted':False}

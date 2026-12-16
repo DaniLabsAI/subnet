@@ -39,3 +39,26 @@ class ModelEligibilityTests(unittest.TestCase):
                      reward_approved=True, paused=False, restricted=False)])
         result = judge(report, score(report, IDENTITY), fleet, 14)
         self.assertEqual(result['candidate_weights'], [[miner['uid'], 65535]])
+
+    def test_output_units_are_model_agnostic(self):
+        from danilabs_validator.platform_rewards import ReportError
+        miners=[dict(uid=i,hotkey=str(i),registration_block=1,model_id=model,paused=False,
+                     restricted=False,reward_approved=True,completed_requests=5,state_samples=5,
+                     ready_state_samples=5,ping_samples=5,p50_gateway_rtt_us=1000)
+                for i,model in enumerate(('a','b','video'))]
+        scores=[dict(uid=i,observed_ready_fraction=1,completion_reliability=1,ping_ms=1,cohorts=[])
+                for i in range(3)]
+        def split():
+            result=judge(dict(miners=miners),dict(scores=scores),dict(observed_at=1,miners=miners),14)
+            self.assertEqual(sum(v for _,v in result['candidate_weights']),65535)
+            return [x['work_share'] for x in result['scores']]
+        miners[0]['output_tokens_by_model']={'a':4500,'other':99}
+        miners[1]['output_tokens_by_model']={'b':13500}
+        self.assertEqual(split(),[.25,.75,0])
+        miners[2].update(non_autoregressive_completed_requests=1,video_ms_by_model={'video':4000})
+        self.assertEqual(split(),[.125,.375,.5])
+        for ms in (-1,60001,True):
+            miners[2]['video_ms_by_model']={'video':ms}
+            with self.assertRaises(ReportError):split()
+        miners[2].update(video_ms_by_model={'video':500},output_tokens_by_model={'video':10})
+        with self.assertRaises(ReportError):split()
