@@ -59,6 +59,7 @@ if [[ ! -f $config/updater.json ]]; then
   release=$(git -C "$source" rev-parse HEAD)
   install -m 0644 "$source"/src/danilabs_validator/{__init__,config,health,monitor,updater}.py \
     "$base/control/danilabs_validator/"
+  install -m 0755 "$source/deploy/dani-validator" /usr/local/bin/dani-validator
   install -m 0755 "$source/deploy/sn2/launch.sh" "$base/launch.sh"
   install -m 0644 "$source"/deploy/sn2/{danilabs-sn2-validator.service,danilabs-sn2-update.service,danilabs-sn2-update.timer} \
     /etc/systemd/system/
@@ -151,6 +152,6 @@ if not updater.await_health(release):
 scoring = json.loads(Path(config['worker_state']).read_text())['report_scoring']
 print(f"Verified {scoring['report_id']} on release {release}.")
 PY
-systemctl enable --now "$timer"
-systemctl is-active "$worker" "$timer"
-echo 'DaniLabs SN2 validator and automatic updates are running.'
+systemctl disable --now "$timer"
+systemctl is-active "$worker"
+echo 'Validator ready. Use sudo dani-validator update to install an announced release.'

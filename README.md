@@ -15,13 +15,13 @@ and allow outbound HTTPS and WSS connections.
 curl -fsSLo install-danilabs-validator.sh https://raw.githubusercontent.com/DaniLabsAI/subnet/main/deploy/install-validator.sh && sudo bash install-danilabs-validator.sh
 ```
 
-Installation starts the worker, verifies a finalized report, and enables
-automatic updates. A successful install prints the Git commit and report ID.
+Installation starts the worker, verifies a finalized report, and leaves
+updates to the operator. A successful install prints the Git commit and report ID.
 
 ## Operate
 
 ```sh
-sudo systemctl status danilabs-sn2-validator.service danilabs-sn2-update.timer
+sudo systemctl status danilabs-sn2-validator.service
 ```
 
 - [Installation, verification, and troubleshooting](docs/validator-onboarding.md)
