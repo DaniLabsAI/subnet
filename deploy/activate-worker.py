@@ -12,7 +12,8 @@ if os.geteuid() != 0 or os.uname().nodename != 'danilabs-validator':
 if len(sys.argv) != 2 or not re.fullmatch('[0-9a-f]{40}',sys.argv[1]):
     raise SystemExit('Pass exactly one full commit ID')
 sha = sys.argv[1]
-release = Path('/opt/danilabs/worker-releases') / sha
+paired = Path('/opt/danilabs/paired-releases') / sha
+release = paired if Path(__file__).name == 'activate-paired-worker.py' else Path('/opt/danilabs/worker-releases') / sha
 if release.is_symlink() or not release.is_dir():
     raise SystemExit('Candidate is missing or symlinked')
 if json.loads((release/'.dani-tested.json').read_text()).get('commit') != sha:
@@ -27,7 +28,8 @@ if json.loads(Path(settings_file).read_text())['network'] != config['network']:
     raise SystemExit('Worker network does not match the root-owned launch configuration')
 ecosystem = {'apps':[{'name':'danilabs-validator','script':config['python'],
     'args':['-m','danilabs_validator','--config',settings_file,
-            'burn-watch','--signer-socket','/run/danilabs-signer/burn.sock'],
+            'burn-watch','--signer-socket','/run/danilabs-signer/burn.sock'] +
+           (['--reports-config','/etc/danilabs/miner-reward-reports.json'] if release == paired else []),
     'cwd':str(release),'interpreter':'none','autorestart':True,'restart_delay':3000,
     'min_uptime':'10s','max_restarts':15,'max_memory_restart':'1G',
     'time':True,'merge_logs':True,'kill_timeout':5000,

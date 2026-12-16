@@ -1,0 +1,148 @@
+#!/usr/bin/python3 -I
+"""Operator-only GitHub update. Never run a worker-writable checkout as signer."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.request import urlopen
+
+ROOT = Path('/opt/danilabs/paired-releases')
+CURRENT = Path('/opt/danilabs/worker-current')
+CRON = Path('/etc/cron.d/danilabs-validator-updater')
+UNIT = 'danilabs-finney-signer.service'
+DROP = Path('/etc/systemd/system') / (UNIT+'.d') / 'zz-paired.conf'
+STATE = Path('/var/lib/dani-validator/finney-worker-state.json')
+
+
+def run(*args, **kw):
+    return subprocess.run(args, check=True, **kw)
+
+
+def github(path):
+    with urlopen('https://api.github.com/repos/DaniLabsAI/subnet/'+path, timeout=15) as r:
+        return json.load(r)
+
+
+def approved(sha):
+    if not re.fullmatch('[0-9a-f]{40}',sha):
+        raise ValueError('Expected a full GitHub commit')
+    commit = github('commits/'+sha)
+    if (commit['sha'] != sha or not commit['commit']['verification']['verified']
+            or github('compare/'+sha+'...main')['status'] not in ('identical','ahead')):
+        raise ValueError('Expected a verified commit merged into main')
+    return sha
+
+
+def stage(sha):
+    release = ROOT/sha
+    if release.exists():
+        if not (release/'.dani-tested.json').is_file():
+            raise ValueError('Incomplete release')
+        return
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        source = Path(tmp)/'source'
+        run('git','clone','-q','--no-checkout','https://github.com/DaniLabsAI/subnet.git',source)
+        run('git','-C',source,'checkout','-q','--detach',sha)
+        if any(p.is_symlink() for p in source.rglob('*')):
+            raise ValueError('Unexpected symlink in release')
+        current = CURRENT
+        if (source/'requirements.lock').read_bytes() != (current/'requirements.lock').read_bytes():
+            raise ValueError('Review dependency changes separately')
+        os.chmod(tmp,0o755)
+        python = json.loads(Path('/etc/danilabs/worker-launch.json').read_text())['python']
+        run('runuser','-u','dani-deploy','--','env','PYTHONPATH='+str(source/'src'),
+            python,'-B','-m','unittest','discover','-s','tests',cwd=source,timeout=240)
+        (source/'.dani-tested.json').write_text(json.dumps({'commit':sha}))
+        source.rename(release)
+
+
+def activate(sha, paired=True):
+    if not re.fullmatch('[0-9a-f]{40}',sha):
+        raise ValueError('Invalid release path')
+    if paired:
+        tmp = DROP.with_suffix('.tmp')
+        tmp.write_text(f'[Service]\nEnvironment=PYTHONPATH={ROOT/sha}/src\n')
+        tmp.replace(DROP)
+    else:
+        DROP.unlink(missing_ok=True)
+    run('systemctl','daemon-reload')
+    run('systemctl','restart',UNIT)
+    run('systemctl','start','danilabs-signer-recovery.service')
+    start = time.time()
+    run('/opt/danilabs/activate-paired-worker.py' if paired else '/usr/local/sbin/danilabs-worker-activate',sha)
+    for _ in range(75):
+        time.sleep(4)
+        state = json.loads(STATE.read_text())
+        if (STATE.stat().st_mtime > start and state.get('release_commit') == sha
+                and state.get('status') == 'healthy' and state.get('signer',{}).get('key_locked') is False
+                and (not paired or state.get('report_scoring',{}).get('status') == 'ready')):
+            return
+    raise RuntimeError('Worker and signer did not recover')
+
+
+def paired_update(sha):
+    if CRON.exists():
+        raise RuntimeError('Retire the worker-only cron before pairing')
+    previous = ROOT/'previous'
+    pending = ROOT/'pending'
+    current = CURRENT.resolve(strict=True)
+    if pending.exists():
+        old = Path(pending.read_text())
+        activate(old.name,old.parent == ROOT)
+        pending.unlink()
+        raise SystemExit('Restored interrupted update. Retry explicitly.')
+    target = ROOT/sha if sha else Path(previous.read_text())
+    if target == current and DROP.exists() and (ROOT/'previous').exists():
+        print('Already installed',current.name)
+        return
+    if sha:
+        stage(sha)
+    pending.write_text(str(current))
+    try:
+        activate(target.name,target.parent == ROOT)
+    except BaseException:
+        activate(current.name,current.parent == ROOT)
+        pending.unlink()
+        raise
+    pending.replace(previous)
+    print('Verified',target.name)
+
+
+def main():
+    os.umask(0o022)
+    os.chdir('/')
+    parser = argparse.ArgumentParser()
+    parser.add_argument('command',choices=['update'])
+    mode = parser.add_mutually_exclusive_group()
+    parser.add_argument('--check', action='store_true')
+    mode.add_argument('--rollback', action='store_true')
+    mode.add_argument('--commit')
+    args = parser.parse_args()
+    if args.check and args.rollback:
+        parser.error('Choose check or rollback')
+    if os.geteuid():
+        parser.error('Run with sudo')
+    with open('/run/lock/dani-validator-update.lock','w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        sha = None
+        if not args.rollback:
+            sha = approved(args.commit or github('releases/latest')['tag_name'].removeprefix('validator-'))
+        if args.check:
+            link = CURRENT if ROOT.is_dir() else Path('/var/lib/danilabs-sn2-deploy/current')
+            print('Installed worker',link.resolve(strict=True).name,'Available',sha)
+        elif ROOT.is_dir():
+            paired_update(sha)
+        else:
+            run('runuser','-u','danilabs-sn2-deploy','--','env','PYTHONPATH=/opt/danilabs-sn2/control',
+                'GIT_TERMINAL_PROMPT=0','/usr/bin/python3','-B','-m','danilabs_validator.updater',
+                '--config','/etc/danilabs-sn2/updater.json','--once',
+                *(['--revision',sha] if sha else ['--rollback']))
+
+
+if __name__ == '__main__':
+    main()

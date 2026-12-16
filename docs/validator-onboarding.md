@@ -14,17 +14,16 @@ curl -fsSLo install-danilabs-validator.sh https://raw.githubusercontent.com/Dani
 ```
 
 The installer provisions Python, starts the worker under systemd, and verifies
-its first signed report against finalized Finney state. It enables automatic
-updates after verification. Rerun the same command to resume an interrupted
+its first signed report against finalized Finney state. Updates are operator-initiated. Rerun the same command to resume an interrupted
 installation.
 
 ## Verify
 
 The installer prints the release commit and verified report ID. Check that the
-worker service and update timer are active.
+worker service is active.
 
 ```sh
-sudo systemctl status danilabs-sn2-validator.service danilabs-sn2-update.timer
+sudo systemctl status danilabs-sn2-validator.service
 sudo journalctl -u danilabs-sn2-validator.service -n 20 --no-pager
 ```
 

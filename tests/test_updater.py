@@ -109,6 +109,17 @@ class UpdaterTests(unittest.TestCase):
                 require_commit(sha)
         require_commit(A)
 
+    def test_operator_pin_and_rollback(self):
+        with tempfile.TemporaryDirectory() as root:
+            updater=self.fixture(root)
+            updater.prepare=Mock()
+            updater.activate_healthy=Mock(return_value=True)
+            with patch('danilabs_validator.updater.command',side_effect=self.fake_command):
+                self.assertEqual(updater.once(revision=A)['status'],'up_to_date')
+                self.assertEqual(updater.once(revision=B)['commit'],B)
+                self.assertEqual(updater.once(rollback=True)['commit'],A)
+            self.assertEqual([call.args[0] for call in updater.activate_healthy.call_args_list],[B,A])
+
 
 if __name__=='__main__':
     unittest.main()

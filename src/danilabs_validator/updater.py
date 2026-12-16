@@ -114,7 +114,7 @@ class Updater:
         print(json.dumps(self.state['last_check'], sort_keys=True), flush=True)
         return result
 
-    def once(self):
+    def once(self, revision=None, rollback=False):
         # The config fixes this URL/ref; candidate code cannot supply fetch targets.
         branch = self.config.get('branch')
         if branch not in ('main', 'master'):
@@ -132,13 +132,22 @@ class Updater:
             return self.record({'status':'fetch_failed', 'error_type':type(exc).__name__,
                                 'running_release_preserved':self.state['accepted']})
         previous = self.state['accepted']
+        if rollback:
+            revision = self.state.get('previous')
+            if not revision:
+                raise UpdateRejected('No previous accepted release')
+        if revision:
+            require_commit(revision)
+            command(['git','--git-dir',str(self.cache),'merge-base','--is-ancestor',revision,sha])
+            sha = revision
         if sha == previous:
             return self.record({'status':'up_to_date','commit':sha})
         if sha in self.state['rejected']:
             return self.record({'status':'quarantined','commit':sha,'running_release_preserved':previous})
         activated = False
         try:
-            command(['git', '--git-dir', str(self.cache), 'merge-base', '--is-ancestor', previous, sha])
+            if not rollback:
+                command(['git', '--git-dir', str(self.cache), 'merge-base', '--is-ancestor', previous, sha])
             self.prepare(sha)
             # Mark the intent durably before activation. Recover even if updater dies.
             self.state['pending'] = sha
@@ -155,6 +164,7 @@ class Updater:
             self.state.pop('pending', None)
             return self.record({'status':'rolled_back' if activated else 'rejected',
                 'failed_commit':sha,'running_release_preserved':previous,'error_type':type(exc).__name__})
+        self.state['previous'] = previous
         self.state['accepted'] = sha
         self.state.pop('pending', None)
         return self.record({'status':'updated','previous':previous,'commit':sha})
@@ -175,6 +185,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
     parser.add_argument('--once', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--revision')
+    mode.add_argument('--rollback', action='store_true')
     args = parser.parse_args()
     config = json.loads(Path(args.config).read_text())
     Path(config['lock_file']).parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +201,7 @@ def main():
         while True:
             try:
                 updater.recover_interrupted()
-                result = updater.once()
+                result = updater.once(args.revision, args.rollback)
             except Exception as exc:
                 result = updater.record({'status':'error','error_type':type(exc).__name__})
             if args.once:
