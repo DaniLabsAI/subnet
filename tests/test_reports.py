@@ -288,6 +288,24 @@ class ReportTests(unittest.TestCase):
         chain.substrate.query.side_effect=[10640,30,360,e['start_time']*1000,e['end_time']*1000]
         snapshot={'source_hash':'fresh','source_block':12000,'last_epoch_block':11000,'epoch_index':30}
         client.check_epoch(report,chain,snapshot,check_boundaries=True)
+        with patch('danilabs_validator.reports.create_substrate') as connect:
+            archive=connect.return_value
+            archive.get_block_hash.return_value=FINNEY_GENESIS
+            for observed in ([10640,0,360],[0,0,360]):
+                chain.substrate.query.side_effect=[*observed,e['start_time']*1000,e['end_time']*1000]
+                archive.query.side_effect=[10640,30,360]
+                client.check_epoch(report,chain,snapshot,check_boundaries=True)
+                self.assertEqual(archive.query.call_args_list[-3:],chain.substrate.query.call_args_list[-5:-2])
+            self.assertEqual(archive.close.call_count,2)
+            chain.substrate.query.side_effect=[10640,31,360]
+            with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+            self.assertEqual(connect.call_count,2)
+            chain.substrate.query.side_effect=[0,0,360]
+            archive.query.side_effect=[10640,29,360]
+            with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+            chain.substrate.query.side_effect=[0,0,360]
+            archive.get_block_hash.return_value='wrong'
+            with self.assertRaisesRegex(ReportError,'genesis'):client.check_epoch(report,chain,snapshot,check_boundaries=True)
         chain.substrate.get_block_hash.return_value='wrong';chain.substrate.get_block_hash.side_effect=None
         with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
 
