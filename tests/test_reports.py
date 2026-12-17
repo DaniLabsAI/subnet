@@ -268,6 +268,7 @@ class ReportTests(unittest.TestCase):
             pins=[58,'llm',100,193,'miner-hotkey',100]
             chain.substrate.query.side_effect=checks+pins+pins+pins[:-1]+[101]+pins[:3]
             self.assertEqual(units(10640),{193:22779,58:1505})
+            fleet['miners'][1]['model_id']='another-video-model'
             self.assertEqual(units(10640),{193:22779,58:1505})
             self.assertEqual(units(10640),{58:1505})  # replaced registration
             self.assertEqual(units(11000),{58:1505})

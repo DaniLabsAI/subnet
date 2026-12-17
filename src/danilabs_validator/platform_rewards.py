@@ -63,10 +63,11 @@ def output_units(row, model):
     durations=row.get('video_ms_by_model',{})
     if not isinstance(tokens,dict) or not isinstance(durations,dict) or tokens.keys() & durations.keys():
         raise ReportError('Invalid output measurements')
+    video_ms=sum(map(integer,durations.values()))
     if (sum(map(integer,tokens.values()))>1048576*(row['completed_requests']-videos)
-            or sum(map(integer,durations.values()))>60000*videos):
+            or video_ms>60000*videos):
         raise ReportError('Output exceeds completed requests')
-    return tokens.get(model,0)+durations.get(model,0)*VIDEO_UNITS_PER_SECOND/1000
+    return tokens.get(model,0)+video_ms*VIDEO_UNITS_PER_SECOND/1000
 
 
 def contributions(report,base,fleet,owner_uid):
