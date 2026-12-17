@@ -1,0 +1,17 @@
+# AI pull request review on DaniLabs' own inference, using spare capacity only.
+# Needs the DANI_REVIEW_API_KEY secret (repository or organization). Without it the job skips.
+name: AI review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  ai-review:
+    uses: DaniLabsAI/.github/.github/workflows/ai-review.yml@main
+    secrets:
+      DANI_REVIEW_API_KEY: ${{ secrets.DANI_REVIEW_API_KEY }}
