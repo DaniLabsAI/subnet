@@ -292,6 +292,7 @@ class ReportClient:
     def __init__(self,config,settings):
         self.config,self.settings=config,settings
         self.previous=None;self.result=None;self.next_poll=0
+        self.history={}
         self.opener=build_opener(ProxyHandler({}),NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
 
     def check_epoch(self,report,chain,snapshot,*,check_boundaries):
@@ -313,30 +314,67 @@ class ReportClient:
                 or block_timestamp(s,e['end_hash'])!=report['window_end']):
             raise ReportError('Report epoch differs from independent finalized chain evidence')
 
-    def poll(self,chain,snapshot):
-        now=int(time.time())
+    def fetch(self, name, previous=None):
+        url=self.config.url.rsplit('/',1)[0]+'/'+name
+        req=Request(url,headers={'User-Agent':'DaniLabs-Validator/2.0','Accept':'application/json'})
+        with self.opener.open(req,timeout=8) as response:
+            return verify(response.read(MAX_BYTES+1),response.headers,self.config.public_key_hex,
+                          self.settings,int(time.time()),previous)
+
+    def prior_reports(self, latest, chain, snapshot, since):
+        # Walk signed half-open windows backwards. A gap defers the entire new row.
+        current=latest
+        while current['epoch']['start_block']>since:
+            end=current['epoch']['start_block']
+            earlier=self.history.get(end)
+            if earlier is None:
+                earlier=self.fetch(current['previous_report_id'])
+                self.check_epoch(earlier,chain,dict(snapshot,last_epoch_block=end,
+                    epoch_index=current['epoch']['index']-1),check_boundaries=True)
+                self.history[end]=earlier
+            if (earlier['window_end']!=current['window_start']
+                    or earlier['epoch']['index']+1!=current['epoch']['index']
+                    or earlier['epoch']['end_hash']!=current['epoch']['start_hash']):
+                raise ReportError('Discontinuous commitment window')
+            yield earlier
+            current=earlier
+        if current['epoch']['start_block']!=since:
+            raise ReportError('Invalid commitment window boundary')
+
+    def poll(self,chain,snapshot,*,since=None):
         current_epoch=snapshot['last_epoch_block']
         if self.previous and self.previous['epoch']['end_block']==current_epoch:
             report=self.previous;cached=True
         else:
             if time.monotonic()<self.next_poll:raise ReportError('Waiting to retry epoch report')
             self.next_poll=time.monotonic()+self.config.poll_seconds
-            req=Request(self.config.url,headers={'User-Agent':'DaniLabs-Validator/2.0','Accept':'application/json'})
-            with self.opener.open(req,timeout=8) as response:
-                report=verify(response.read(MAX_BYTES+1),response.headers,self.config.public_key_hex,self.settings,now,self.previous)
+            report=self.fetch('latest',self.previous)
             cached=False
         self.check_epoch(report,chain,snapshot,check_boundaries=not cached)
         # Validate every signed row before considering current eligibility.
         # The immutable epoch report may retain registrations that have since
         # retired. They must never earn or invalidate other verified miners.
         platform_mode=self.config.reward_mode=='platform_json'
+        prior=[]
+        miners=report['miners']
         if platform_mode:
-            reported={m['hotkey']:{'uid':m['uid'],'registration_block':m['registration_block']}
-                      for m in report['miners']}
-            score(report,reported)
+            if since is not None:
+                self.history={end:r for end,r in self.history.items() if end>since}
+                prior=list(self.prior_reports(report,chain,snapshot,since))
+            else:
+                self.history.clear()
+            self.history[current_epoch]=report
+            registrations={}
+            for epoch in [report,*prior]:
+                reported={m['hotkey']:{'uid':m['uid'],'registration_block':m['registration_block']}
+                          for m in epoch['miners']}
+                score(epoch,reported)
+                for m in epoch['miners']:
+                    registrations[m['hotkey'],m['uid'],m['registration_block']]=m
+            miners=registrations.values()
         # Recheck current identity even when the epoch snapshot is cached.
-        identities={};eligible=[];excluded=[]
-        for miner in report['miners']:
+        identities={};excluded=[]
+        for miner in miners:
             hotkey=miner['hotkey']
             def q(name,args):return value(chain.substrate.query('SubtensorModule',name,args,block_hash=snapshot['source_hash']))
             uid=q('Uids',[self.settings.netuid,hotkey])
@@ -350,25 +388,32 @@ class ReportClient:
                     excluded.append({'uid':miner['uid'],'reason':'registration_changed_at_finalized_head'})
                     continue
                 raise ReportError('Finalized miner registration differs from report')
-            identities[hotkey]=identity;eligible.append(miner)
+            identities[hotkey]=identity
         # Recompute after every finalized identity check; cached scores must not
         # retain a miner that retired during this report's epoch.
-        scoring_report=report|{'miners':eligible} if platform_mode else report
+        def eligible(epoch):
+            return epoch|{'miners':[m for m in epoch['miners'] if identities.get(m['hotkey'])==
+                                    {'uid':m['uid'],'registration_block':m['registration_block']}]}
+        scoring_report=eligible(report) if platform_mode else report
         result=score(scoring_report,identities)
         preview=result
-        if self.config.reward_mode=='platform_json':
+        if platform_mode:
             from .platform_rewards import load_candidates
-            preview=load_candidates(self,scoring_report,identities,result,snapshot)
+            history=[(r,score(r,identities)) for r in map(eligible,prior)]
+            result['window_reports']=[[r['epoch']['end_block'],r['report_sha256']]
+                                      for r in [*reversed(prior),report]]
+            preview=load_candidates(self,scoring_report,identities,result,snapshot,history)
             result=result|{'platform_scoring':preview,'candidate_weights':preview['candidate_weights'],
                 'reward_eligible':preview['reward_eligible'],'reward_policy_version':preview['policy_version'],
                 'production_weight_gate':'validator_signed_platform_im'}
             result=result|{'registration_filter':{'finalized_source_block':snapshot['source_block'],
-                'eligible_miners':len(eligible),'excluded_miners':excluded}}
+                'eligible_miners':len(identities),'excluded_miners':excluded}}
         elif self.config.quality_evidence_path:
             from .quality import load_candidates
             preview=load_candidates(report,identities,self.config)
             result=result|{'quality_scoring':preview}
         result=result|{'submission_preview':weight_preview(preview,chain,snapshot,self.settings,burn_bps=self.config.burn_bps)}
         result=result|{'finalized_source_block':snapshot['source_block'],'finalized_source_hash':snapshot['source_hash']}
+        self.identities=identities
         self.previous=report;self.result=result
         return result|{'status':'ready','cached':cached}

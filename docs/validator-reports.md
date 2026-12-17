@@ -4,6 +4,21 @@ The validator evaluates miners using signed performance reports for finalized
 Finney SN2 epochs. Each report includes its ID, content digest, and epoch
 boundaries. Compare results from the same report ID and digest.
 
+## Platform commitment windows
+
+The worker previews one epoch. For platform commit/reveal, the signer combines
+all contiguous finalized reports after the last revealed report through the
+latest completed epoch. It checks eligibility per epoch against current fleet
+approval and finalized registrations, sums availability and output separately,
+then normalizes once. Each output token counts once and each delivered second
+of video counts as 4,500 units.
+
+A fresh signer starts with the latest verified report. An existing pending
+commitment keeps its original row. Retries use the saved row and report hashes.
+Only a finalized reveal or verified recovery advances the saved boundary.
+Expired commitments leave the interval open. Missing reports or historical
+chain data defer new commitments until verification succeeds.
+
 ## Reports
 
 - [Latest finalized report](https://api.danilabs.ai/v1/validator/reports/latest)

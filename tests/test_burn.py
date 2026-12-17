@@ -107,7 +107,8 @@ class BurnTests(unittest.TestCase):
             signer.chain.substrate=Mock()
             digest='0x'+bytes(range(32)).hex()
             signer.chain.substrate.query.return_value=[[(tuple(range(32)),),3,80,0]]
-            signer.state['pending']={'identity':[73,'owner-hotkey',1,10,'validator-hotkey',20],
+            signer.state['reward_through']=40
+            signer.state['pending']={'window_reports':[[60,'first'],[75,'second']],'identity':[73,'owner-hotkey',1,10,'validator-hotkey',20],
                 'commit_hash':digest,'salt':[1,2,3], 'prepared_block':80,'last_attempt_block':80}
             signer.persist(snapshot)
             restarted=BurnSigner(settings,folder+'/state.json',signer.chain.substrate,keys=Mock(is_unlocked=False))
@@ -116,10 +117,22 @@ class BurnTests(unittest.TestCase):
             self.assertEqual(restarted.maintain()['status'],'locked')
             restarted.submit.assert_not_called()
             restarted.keys.is_unlocked=True
+            snapshot['epoch_index']=5
+            self.assertEqual(restarted.maintain()['status'],'expired_commit')
+            self.assertEqual(restarted.state['reward_through'],40)
+            self.assertNotIn('pending',restarted.state)
+            snapshot['epoch_index']=4
+            restarted.state['pending']=signer.state['pending']
+            restarted.submit.side_effect=TimeoutError
+            with self.assertRaises(TimeoutError):
+                restarted.maintain()
+            self.assertEqual(restarted.state['reward_through'],40)
+            restarted.submit.reset_mock(side_effect=True)
             self.assertEqual(restarted.maintain()['status'],'revealed')
             restarted.submit.assert_called_once_with('reveal_weights',{
                 'netuid':73,'uids':[1],'values':[65535],'salt':[1,2,3],'version_key':0},snapshot)
             self.assertNotIn('pending',restarted.state)
+            self.assertEqual(restarted.state['reward_through'],75)
 
     def test_new_release_cannot_pass_using_old_or_stale_heartbeat(self):
         state={'release_commit':'new','status':'healthy','network':'localnet',

@@ -175,6 +175,13 @@ class BurnSigner:
         save_state(self.state_file, self.state)
         return result
 
+    def finish_reveal(self, snapshot):
+        from .performance_allocation import pending_end
+        end = pending_end(self.state.pop('pending'))
+        if end is not None:
+            self.state['reward_through'] = end
+        self.persist(snapshot)
+
     def maintain(self):
         if not self.policy.enabled:
             return {'status':'disabled', **self.key_status()}
@@ -253,14 +260,12 @@ class BurnSigner:
                 transaction = self.submit("reveal_weights", {
                     "netuid": n, "uids": pending_uids, "values": pending_weights,
                     "salt": pending["salt"], "version_key": self.policy.version_key}, snapshot)
-                self.state.pop("pending")
-                self.persist(snapshot)
+                self.finish_reveal(snapshot)
                 return {**common, "status": "revealed", "transaction": transaction}
             # A finalized row plus advanced last_update can resolve a reveal whose
             # final receipt was lost during a restart, without changing identity.
             if matches(snapshot, pending_uids, pending_weights) and validator["last_update"] > pending["prepared_block"]:
-                self.state.pop("pending")
-                self.persist(snapshot)
+                self.finish_reveal(snapshot)
                 return {**common, "status": "maintained", "recovered_after_restart": True}
             if snapshot["source_block"] - pending["last_attempt_block"] < 4:
                 return {**common, "status": "pending", "reason": "awaiting commit finality"}
@@ -270,6 +275,8 @@ class BurnSigner:
                 "netuid": n, "commit_hash": pending["commit_hash"]}, snapshot)
             return {**common, "status": "committed", "transaction": transaction}
 
+        if not uids and (common['reward_policy'] or {}).get('status') == 'awaiting_next_epoch':
+            return {**common, 'status':'maintained'}
         if not uids:
             return {**common, 'status': 'verification_unavailable', 'retry_next_poll': True}
         age = snapshot["source_block"] - validator["last_update"]
@@ -297,6 +304,8 @@ class BurnSigner:
         elif len(uids) > 1:
             self.state['pending'].update(uids=uids, values=weights,
                                          allocation=self.policy.qualification_allocation)
+        if getattr(self, 'window_reports', None):
+            self.state['pending']['window_reports'] = self.window_reports
         # Persist the salt BEFORE broadcast; worker updates cannot lose it.
         self.persist(snapshot)
         transaction = self.submit("commit_weights", {"netuid": n, "commit_hash": commit_hash}, snapshot)
