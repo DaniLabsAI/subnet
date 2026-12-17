@@ -5,6 +5,7 @@ No SSH, wallet, signer socket or extrinsic writer exists in this module.
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
@@ -19,7 +20,8 @@ from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHand
 import certifi
 from bittensor_wallet import Keypair
 
-from .chain import value
+from .chain import create_substrate, value
+from .config import FINNEY_GENESIS
 
 SCHEMA='danilabs.validator-report.v2'
 METRICS='gateway-terminal-v2'
@@ -305,11 +307,22 @@ class ReportClient:
                 or s.get_block_hash(e['end_block'])!=e['end_hash']
                 or s.get_block_hash(e['start_block'])!=e['start_hash']):
             raise ReportError('Report boundaries are not canonical finalized blocks')
-        def q(module,name,args,at_hash):return value(s.query(module,name,args,block_hash=at_hash))
         parent=s.get_block_hash(e['end_block']-1)
-        if (q('SubtensorModule','LastEpochBlock',[self.settings.netuid],parent)!=e['start_block']
-                or q('SubtensorModule','SubnetEpochIndex',[self.settings.netuid],e['end_hash'])!=e['index']
-                or q('SubtensorModule','Tempo',[self.settings.netuid],e['end_hash'])!=e['tempo_blocks']
+        def boundaries(node):
+            return tuple(value(node.query('SubtensorModule',name,[self.settings.netuid],block_hash=at))
+                         for name,at in [('LastEpochBlock',parent),('SubnetEpochIndex',e['end_hash']),
+                                         ('Tempo',e['end_hash'])])
+
+        expected=(e['start_block'],e['index'],e['tempo_blocks'])
+        observed=boundaries(s)
+        # Finney returns SCALE defaults for pruned state. Never override conflicting evidence.
+        if (self.settings.expected_genesis==FINNEY_GENESIS and observed!=expected
+                and all(v in (None,0,want) for v,want in zip(observed,expected))):
+            with closing(create_substrate('wss://archive.chain.opentensor.ai:443')) as archive:
+                if archive.get_block_hash(0)!=FINNEY_GENESIS:
+                    raise ReportError('Archive genesis mismatch')
+                observed=boundaries(archive)
+        if (observed!=expected
                 or block_timestamp(s,e['start_hash'])!=report['window_start']
                 or block_timestamp(s,e['end_hash'])!=report['window_end']):
             raise ReportError('Report epoch differs from independent finalized chain evidence')
