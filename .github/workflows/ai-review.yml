@@ -1,5 +1,5 @@
-# AI pull request review on DaniLabs' own inference, using spare capacity only.
-# Needs the DANI_REVIEW_API_KEY secret (repository or organization). Without it the job skips.
+# Advisory AI pull request review on DaniLabs' own GLM inference, spare capacity only.
+# Design, prompts and setup: .github/ai-review/README.md
 name: AI review
 
 on:
@@ -11,7 +11,50 @@ permissions:
   pull-requests: write
 
 jobs:
-  ai-review:
-    uses: DaniLabsAI/.github/.github/workflows/ai-review.yml@main
-    secrets:
-      DANI_REVIEW_API_KEY: ${{ secrets.DANI_REVIEW_API_KEY }}
+  review:
+    # Same-repository PRs only: fork PRs get no secrets, and we never run PR code.
+    if: >-
+      !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.type != 'Bot'
+      && !contains(github.event.pull_request.labels.*.name, 'skip-ai-review')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60  # keep above AI_REVIEW_MAX_WAIT_MINUTES
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out the pull request (read only, never executed)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr
+
+      # The reviewer and its prompts come from the base branch, so a PR can't
+      # change the code that runs with the API key. Prompt edits apply after merge.
+      - name: Check out the reviewer from the base branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/ai-review
+          persist-credentials: false
+          path: base
+
+      - name: Review
+        working-directory: pr
+        env:
+          DANI_REVIEW_API_KEY: ${{ secrets.DANI_REVIEW_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          AI_REVIEW_BASE_URL: https://api.danilabs.ai/glm/v1
+          AI_REVIEW_MODEL: zai-org/GLM-5.3-Flash
+          AI_REVIEW_REVIEWERS: bugs-diff,bugs-context,security,compat,rules
+          AI_REVIEW_MAX_WAIT_MINUTES: "40"
+        run: |
+          tool="$GITHUB_WORKSPACE/base/.github/ai-review/review.py"
+          if [ ! -f "$tool" ]; then
+            echo "::notice::AI review is not on the base branch yet; skipping"
+            exit 0
+          fi
+          python3 -I "$tool"
