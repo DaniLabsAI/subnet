@@ -44,10 +44,9 @@ class ModelEligibilityTests(unittest.TestCase):
         from danilabs_validator.platform_rewards import output_units, ReportError
         row = dict(completed_requests=2, non_autoregressive_completed_requests=2,
                    video_ms_by_model={'first': 5062, 'second': 8000})
-        for current in ('first', 'second', 'third'):
-            self.assertEqual(output_units(row, current), 58779)
+        self.assertEqual(output_units(row), 58779)
         with self.assertRaises(ReportError):
-            output_units(dict(row, video_ms_by_model={'first': 60000, 'second': 60001}), 'first')
+            output_units(dict(row, video_ms_by_model={'first': 60000, 'second': 60001}))
 
     def test_output_units_are_model_agnostic(self):
         from danilabs_validator.platform_rewards import ReportError
@@ -61,10 +60,11 @@ class ModelEligibilityTests(unittest.TestCase):
             result=judge(dict(miners=miners),dict(scores=scores),dict(observed_at=1,miners=miners),14)
             self.assertEqual(sum(v for _,v in result['candidate_weights']),65535)
             return [x['work_share'] for x in result['scores']]
-        miners[0]['output_tokens_by_model']={'a':4500,'other':99}
+        miners[0]['output_tokens_by_model']={'a':4401,'other':99}
         miners[1]['output_tokens_by_model']={'b':13500}
         self.assertEqual(split(),[.25,.75,0])
         miners[2].update(non_autoregressive_completed_requests=1,video_ms_by_model={'video':4000})
+        for miner in miners:miner['model_id']='new-model'
         self.assertEqual(split(),[.125,.375,.5])
         for ms in (-1,60001,True):
             miners[2]['video_ms_by_model']={'video':ms}

@@ -57,17 +57,18 @@ def normalize(shares):
     for uid in sorted(units,key=lambda uid:(-(exact[uid]-units[uid]),uid))[:65535-sum(units.values())]:units[uid]+=1
     return [[uid,units[uid]] for uid in sorted(units) if units[uid]]
 
-def output_units(row, model):
+def output_units(row):
     videos=integer(row.get('non_autoregressive_completed_requests',0),row['completed_requests'])
     tokens=row.get('output_tokens_by_model',{})
     durations=row.get('video_ms_by_model',{})
     if not isinstance(tokens,dict) or not isinstance(durations,dict) or tokens.keys() & durations.keys():
         raise ReportError('Invalid output measurements')
     video_ms=sum(map(integer,durations.values()))
-    if (sum(map(integer,tokens.values()))>1048576*(row['completed_requests']-videos)
+    output_tokens=sum(map(integer,tokens.values()))
+    if (output_tokens>1048576*(row['completed_requests']-videos)
             or video_ms>60000*videos):
         raise ReportError('Output exceeds completed requests')
-    return tokens.get(model,0)+video_ms*VIDEO_UNITS_PER_SECOND/1000
+    return output_tokens+video_ms*VIDEO_UNITS_PER_SECOND/1000
 
 
 def contributions(report,base,fleet,owner_uid):
@@ -86,7 +87,7 @@ def contributions(report,base,fleet,owner_uid):
         ping=250_000/(250_000+row['p50_gateway_rtt_us'])
         availability=fraction*reliability*(.95+.05*ping)
         if availability<=0:continue
-        yield uid,availability,output_units(row,current['model_id']),fraction,history['ping_ms']
+        yield uid,availability,output_units(row),fraction,history['ping_ms']
 
 
 def judge(report,base,fleet,owner_uid,prior=()):
