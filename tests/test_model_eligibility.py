@@ -40,6 +40,15 @@ class ModelEligibilityTests(unittest.TestCase):
         result = judge(report, score(report, IDENTITY), fleet, 14)
         self.assertEqual(result['candidate_weights'], [[miner['uid'], 65535]])
 
+    def test_video_credit_survives_model_switches(self):
+        from danilabs_validator.platform_rewards import output_units, ReportError
+        row = dict(completed_requests=2, non_autoregressive_completed_requests=2,
+                   video_ms_by_model={'first': 5062, 'second': 8000})
+        for current in ('first', 'second', 'third'):
+            self.assertEqual(output_units(row, current), 58779)
+        with self.assertRaises(ReportError):
+            output_units(dict(row, video_ms_by_model={'first': 60000, 'second': 60001}), 'first')
+
     def test_output_units_are_model_agnostic(self):
         from danilabs_validator.platform_rewards import ReportError
         miners=[dict(uid=i,hotkey=str(i),registration_block=1,model_id=model,paused=False,

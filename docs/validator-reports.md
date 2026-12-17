@@ -10,8 +10,9 @@ The worker previews one epoch. For platform commit/reveal, the signer combines
 all contiguous finalized reports after the last revealed report through the
 latest completed epoch. It checks eligibility per epoch against current fleet
 approval and finalized registrations, sums availability and output separately,
-then normalizes once. Each output token counts once and each delivered second
-of video counts as 4,500 units.
+then normalizes once. Each output token for the assigned text model counts
+once. Each second of verified video delivered by the same registration counts
+as 4,500 units across all video models, even after a model switch.
 
 A fresh signer starts with the latest verified report. An existing pending
 commitment keeps its original row. Retries use the saved row and report hashes.
