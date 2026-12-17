@@ -33,6 +33,13 @@ def policy_config(signer):
     return config, digest
 
 
+def pending_end(pending):
+    if pending.get('window_reports'):
+        return pending['window_reports'][-1][0]
+    # Pre-upgrade commitments pin a single report.
+    return pending.get('reward_allocation', {}).get('epoch_end_block')
+
+
 def row(signer, snapshot, *, pending=None):
     """Keep commit/reveal vectors stable while rechecking every miner identity."""
     owner = snapshot['owner']['uid']
@@ -53,12 +60,24 @@ def row(signer, snapshot, *, pending=None):
             raise CustodyError('Reward allocation policy changed')
     else:
         signer.reward_allocation = None
+        signer.window_reports = None
         try:
             client = getattr(signer, 'reward_client', None)
             if client is None or client.config != config:
                 client = signer.reward_client = ReportClient(config, signer.settings)
             try:
-                report = client.poll(signer.chain, snapshot)
+                if config.reward_mode=='platform_json' and signer.settings.weight_submission_mode=='legacy-commit-reveal':
+                    since = pending_end(signer.state.get('pending', {})) or signer.state.get('reward_through')
+                    if since == snapshot['last_epoch_block']:
+                        signer.reward_status={'status':'awaiting_next_epoch'}
+                        return [], []
+                    report=client.poll(signer.chain,snapshot,since=since)
+                    if since is None:
+                        signer.state['reward_through']=client.previous['epoch']['start_block']
+                        signer.persist(snapshot)
+                    signer.window_reports=report['window_reports']
+                else:
+                    report = client.poll(signer.chain, snapshot)
             except Exception as exc:
                 # Missing proof cannot authorize a new allocation, including full owner weight.
                 signer.reward_status = {'status': 'verification_unavailable',
@@ -71,8 +90,8 @@ def row(signer, snapshot, *, pending=None):
                 return full
             candidates = quality['candidate_weights']
             selected = {uid for uid, _ in candidates}
-            identities = [{key: miner[key] for key in ('uid', 'hotkey', 'registration_block')}
-                          for miner in client.previous['miners'] if miner['uid'] in selected]
+            identities = [dict(pin, hotkey=key) for key, pin in client.identities.items()
+                          if pin['uid'] in selected]
             if len(identities) != len(selected):
                 raise CustodyError('Reward identity coverage is incomplete')
             evidence = {'config_sha256': config_digest, 'burn_bps': signer.policy.reward_burn_bps,

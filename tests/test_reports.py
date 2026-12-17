@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock,patch
+from unittest.mock import MagicMock,Mock,patch
 
 from bittensor_wallet import Keypair
 
@@ -229,6 +229,56 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(result['cached']);client.opener.open.assert_not_called()
         with self.assertRaises(ReportError):
             client.check_epoch(client.previous,chain,snapshot|{'last_epoch_block':11360,'epoch_index':31},check_boundaries=False)
+
+    def test_commit_window_carries_wan_once_across_idle_epoch(self):
+        wan='Wan-AI/Wan2.2-S2V-14B'
+        old=document()
+        old['epoch']['index']=26982
+        video=old['miners'][0]
+        video.update(uid=193,completed_requests=1,valid_samples=0,models=[],
+                     non_autoregressive_completed_requests=1,video_ms_by_model={wan:5062})
+        latest=document()
+        latest.update(report_id='sn2-v2-11360',previous_report_id=old['report_id'],
+                      window_start=old['window_end'],window_end=NOW+4260,
+                      generated_at=NOW+4290,next_update_estimate=NOW+8610)
+        latest['epoch'].update(index=26983,start_block=11000,end_block=11360,
+            start_hash=old['epoch']['end_hash'],end_hash='0x'+'77'*32,finalized_block=11365,
+            start_time=latest['window_start'],end_time=latest['window_end'])
+        text=latest['miners'][0]
+        text.update(hotkey='llm',output_tokens_by_model={'openai/gpt-oss-20b':1505})
+        fleet=dict(observed_at=NOW,miners=[dict(m,model_id=model,reward_approved=True,
+            paused=False,restricted=False) for m,model in [(text,'openai/gpt-oss-20b'),(video,wan)]])
+        client=ReportClient(ReportSettings('https://api.danilabs.ai/v1/validator/reports/latest',
+                            PUBLIC.hex(),reward_mode='platform_json'),SETTINGS)
+        client.previous=verify(*signed(latest),PUBLIC.hex(),SETTINGS,NOW+4300)
+        chain=Mock()
+        snapshot=dict(source_hash='head',source_block=12000,last_epoch_block=11360,
+                      epoch_index=26983,owner={'uid':14})
+        client.opener=MagicMock()
+        response=client.opener.open.return_value.__enter__.return_value
+        response.read.return_value,response.headers=signed(old)
+        chain.substrate.get_block_hash.side_effect=lambda b:{11005:old['epoch']['finalized_hash'],
+            11000:old['epoch']['end_hash'],10640:old['epoch']['start_hash'],10999:'parent'}[b]
+        checks=[10640,26982,360,old['window_start']*1000,old['window_end']*1000]
+        def units(since):
+            result=client.poll(chain,snapshot,since=since)
+            return {m['uid']:m['output_units'] for m in result['platform_scoring']['scores']}
+        with patch('danilabs_validator.platform_rewards.verify_fleet',return_value=fleet), \
+             patch('danilabs_validator.reports.weight_preview'):
+            pins=[58,'llm',100,193,'miner-hotkey',100]
+            chain.substrate.query.side_effect=checks+pins+pins+pins[:-1]+[101]+pins[:3]
+            self.assertEqual(units(10640),{193:22779,58:1505})
+            self.assertEqual(units(10640),{193:22779,58:1505})
+            self.assertEqual(units(10640),{58:1505})  # replaced registration
+            self.assertEqual(units(11000),{58:1505})
+            with self.assertRaises(ReportError):
+                units(11360)
+
+    def test_prior_report_gap_defers_window(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
+        client.fetch=Mock(return_value=validated())
+        with self.assertRaises(ReportError):
+            list(client.prior_reports(validated(),Mock(),{'source_block':12000},10280))
 
     def test_epoch_boundaries_checked_against_independent_chain(self):
         client=ReportClient(ReportSettings('https://api.danilabs.ai/v1/validator/reports/latest',PUBLIC.hex()),SETTINGS)

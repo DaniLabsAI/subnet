@@ -69,13 +69,12 @@ def output_units(row, model):
     return tokens.get(model,0)+durations.get(model,0)*VIDEO_UNITS_PER_SECOND/1000
 
 
-def judge(report,base,fleet,owner_uid):
+def contributions(report,base,fleet,owner_uid):
     # Delivery and availability are measured over the signed epoch, before scoring.
     eligible={m['uid']:m for m in fleet['miners'] if m['reward_approved'] and m['model_id'].strip()
               and not m['paused'] and not m['restricted'] and m['uid']!=owner_uid}
     stats={m['uid']:m for m in report['miners']}
     scored={m['uid']:m for m in base['scores']}
-    ready={};work={};details=[]
     for uid,current in sorted(eligible.items()):
         row=stats.get(uid)
         if (not row or (row['hotkey'],row['registration_block'])!=(current['hotkey'],current['registration_block'])
@@ -86,11 +85,18 @@ def judge(report,base,fleet,owner_uid):
         ping=250_000/(250_000+row['p50_gateway_rtt_us'])
         availability=fraction*reliability*(.95+.05*ping)
         if availability<=0:continue
-        ready[uid]=availability
-        work[uid]=output_units(row,current['model_id'])
-        details.append({'uid':uid,'availability_score':availability,
-                        'ready_fraction':fraction,'ping_ms':history['ping_ms'],
-                        'output_units':work[uid]})
+        yield uid,availability,output_units(row,current['model_id']),fraction,history['ping_ms']
+
+
+def judge(report,base,fleet,owner_uid,prior=()):
+    ready={};work={};details={}
+    for epoch,metrics in [(report,base),*prior]:
+        for uid,availability,units,fraction,ping in contributions(epoch,metrics,fleet,owner_uid):
+            ready[uid]=ready.get(uid,0)+availability
+            work[uid]=work.get(uid,0)+units
+            details.setdefault(uid,{'uid':uid,'ready_fraction':fraction,'ping_ms':ping})
+            details[uid].update(availability_score=ready[uid],output_units=work[uid])
+    details=list(details.values())
     w=sum(work.values())
     for detail in details:
         detail['work_share']=detail['output_units']/w if w else 0
@@ -107,10 +113,10 @@ def judge(report,base,fleet,owner_uid):
         'verification_scope':'publisher_signature_finalized_identity_freshness_and_metric_bounds',
         'execution_proof':'unattested','chain_writes':False,'weights_submitted':False}
 
-def load_candidates(client,report,identities,base,snapshot):
+def load_candidates(client,report,identities,base,snapshot,prior):
     parsed=urlsplit(client.config.url)
     url=urlunsplit((parsed.scheme,parsed.netloc,'/v1/validator/fleet/v2','',''))
     with client.opener.open(Request(url,headers={'Accept':'application/json','User-Agent':'DaniLabs-Validator/2.0'}),timeout=8) as response:
         fleet=verify_fleet(response.read(MAX_BYTES+1),response.headers,client.config.public_key_hex,
                            client.settings,report,identities)
-    return judge(report,base,fleet,snapshot['owner']['uid'])
+    return judge(report,base,fleet,snapshot['owner']['uid'],prior)
