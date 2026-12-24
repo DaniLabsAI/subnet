@@ -78,8 +78,8 @@ gateway, and token counts come from the serving runtime. The report signature
 authenticates the published measurements. Independent token and correctness
 checks provide separate evidence about execution.
 
-## Platform IM v5
+## Platform IM v6
 
 After burn, eligible miners share 20% by availability and 80% by delivered work. Each LLM output token earns one unit. Each second of video earns 500 units at any resolution. Five seconds and 2,500 output tokens earn equal work credit.
 
-Only measurements for the current approved model count. With no measured output, including legacy reports, availability determines the split. Signatures authenticate measurements without proving execution. Upgrade worker and signer together before enabling new reports.
+Eligible work stays credited across model switches within the same registration. With no measured output, including legacy reports, availability determines the split. Signatures authenticate measurements without proving execution. Upgrade worker and signer together before enabling new reports.
