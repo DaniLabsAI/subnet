@@ -44,7 +44,7 @@ class ModelEligibilityTests(unittest.TestCase):
         from danilabs_validator.platform_rewards import output_units, ReportError
         row = dict(completed_requests=2, non_autoregressive_completed_requests=2,
                    video_ms_by_model={'first': 5062, 'second': 8000})
-        self.assertEqual(output_units(row), 58779)
+        self.assertEqual(output_units(row), 6531)
         with self.assertRaises(ReportError):
             output_units(dict(row, video_ms_by_model={'first': 60000, 'second': 60001}))
 
@@ -65,7 +65,7 @@ class ModelEligibilityTests(unittest.TestCase):
         self.assertEqual(split(),[.25,.75,0])
         miners[2].update(non_autoregressive_completed_requests=1,video_ms_by_model={'video':4000})
         for miner in miners:miner['model_id']='new-model'
-        self.assertEqual(split(),[.125,.375,.5])
+        self.assertEqual(split(),[.225,.675,.1])
         for ms in (-1,60001,True):
             miners[2]['video_ms_by_model']={'video':ms}
             with self.assertRaises(ReportError):split()

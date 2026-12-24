@@ -7,8 +7,8 @@ from .reports import MAX_BYTES,ReportError,integer,strict_json
 
 MIN_HISTORY=5
 AVAILABILITY_SHARE=.20
-POLICY='platform-im-v5-video-output'
-VIDEO_UNITS_PER_SECOND=4500
+POLICY='platform-im-v6-video-output'
+VIDEO_UNITS_PER_SECOND=500
 
 def verify_fleet(body,headers,public_key,settings,report,identities,now=None):
     if len(body)>MAX_BYTES:raise ReportError('Fleet evidence exceeds size limit')
