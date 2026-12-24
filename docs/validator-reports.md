@@ -12,7 +12,7 @@ latest completed epoch. It checks eligibility per epoch against current fleet
 approval and finalized registrations, sums availability and output separately,
 then normalizes once. Each output token for the assigned text model counts
 once. Each second of verified video delivered by the same registration counts
-as 4,500 units across all video models, even after a model switch.
+as 500 units across all video models, even after a model switch.
 
 A fresh signer starts with the latest verified report. An existing pending
 commitment keeps its original row. Retries use the saved row and report hashes.
@@ -78,8 +78,8 @@ gateway, and token counts come from the serving runtime. The report signature
 authenticates the published measurements. Independent token and correctness
 checks provide separate evidence about execution.
 
-## Platform IM v5
+## Platform IM v6
 
-After burn, eligible miners share 20% by availability and 80% by delivered work. Each LLM output token earns one unit. Each second of video earns 4,500 units at any resolution. Five seconds and 22,500 output tokens earn equal work credit.
+After burn, eligible miners share 20% by availability and 80% by delivered work. Each LLM output token earns one unit. Each second of video earns 500 units at any resolution. Five seconds and 2,500 output tokens earn equal work credit.
 
-Only measurements for the current approved model count. With no measured output, including legacy reports, availability determines the split. Signatures authenticate measurements without proving execution. Upgrade worker and signer together before enabling new reports.
+Eligible work stays credited across model switches within the same registration. With no measured output, including legacy reports, availability determines the split. Signatures authenticate measurements without proving execution. Upgrade worker and signer together before enabling new reports.
