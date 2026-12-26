@@ -7,7 +7,8 @@ from .reports import MAX_BYTES,ReportError,integer,strict_json
 
 MIN_HISTORY=5
 AVAILABILITY_SHARE=.20
-POLICY='platform-im-v6-video-output'
+POLICY='platform-im-v7-availability'
+DAY_MINUTES=1440
 VIDEO_UNITS_PER_SECOND=500
 
 def verify_fleet(body,headers,public_key,settings,report,identities,now=None):
@@ -71,32 +72,50 @@ def output_units(row):
     return output_tokens+video_ms*VIDEO_UNITS_PER_SECOND/1000
 
 
+def readiness(row,minutes):
+    # Only observed ready minutes can meet MIN_HISTORY. A completed platform
+    # switch removes time from the denominator, never creates a ready sample.
+    states=integer(row['state_samples'],minutes)
+    ready=integer(row['ready_state_samples'],states)
+    excused=integer(row.get('switch_minutes'),minutes-ready)
+    day_ready=integer(row.get('ready_minutes_24h'),DAY_MINUTES)
+    day_excused=integer(row.get('switch_minutes_24h'),DAY_MINUTES-day_ready)
+    if (day_ready<ready or day_excused<excused
+            or day_ready-ready+day_excused-excused>DAY_MINUTES-minutes):
+        raise ReportError('Availability windows disagree')
+    if not ready:return 0,0
+    return ready/(minutes-excused),day_ready/(DAY_MINUTES-day_excused)
+
+
 def contributions(report,base,fleet,owner_uid):
     # Delivery and availability are measured over the signed epoch, before scoring.
     eligible={m['uid']:m for m in fleet['miners'] if m['reward_approved'] and m['model_id'].strip()
               and not m['paused'] and not m['restricted'] and m['uid']!=owner_uid}
     stats={m['uid']:m for m in report['miners']}
     scored={m['uid']:m for m in base['scores']}
-    for uid,current in sorted(eligible.items()):
-        row=stats.get(uid)
-        if (not row or (row['hotkey'],row['registration_block'])!=(current['hotkey'],current['registration_block'])
+    minutes=integer(report['window_end'])//60-integer(report['window_start'])//60
+    if not 0<minutes<=DAY_MINUTES:raise ReportError('Invalid availability window')
+    for uid,row in sorted(stats.items()):
+        fraction,rolling=readiness(row,minutes)
+        current=eligible.get(uid)
+        if (not current or (row['hotkey'],row['registration_block'])!=(current['hotkey'],current['registration_block'])
             or row['state_samples']<MIN_HISTORY or row['ready_state_samples']<MIN_HISTORY
             or row['ping_samples']<MIN_HISTORY or not row['completed_requests']):continue
-        history=scored[uid];fraction=history['observed_ready_fraction']
+        history=scored[uid]
         reliability=history['completion_reliability']
         ping=250_000/(250_000+row['p50_gateway_rtt_us'])
-        availability=fraction*reliability*(.95+.05*ping)
+        availability=fraction*(.5+.5*rolling)*reliability*(.95+.05*ping)
         if availability<=0:continue
-        yield uid,availability,output_units(row),fraction,history['ping_ms']
+        yield uid,availability,output_units(row),fraction,rolling,history['ping_ms']
 
 
 def judge(report,base,fleet,owner_uid,prior=()):
     ready={};work={};details={}
     for epoch,metrics in [(report,base),*prior]:
-        for uid,availability,units,fraction,ping in contributions(epoch,metrics,fleet,owner_uid):
+        for uid,availability,units,fraction,rolling,ping in contributions(epoch,metrics,fleet,owner_uid):
             ready[uid]=ready.get(uid,0)+availability
             work[uid]=work.get(uid,0)+units
-            details.setdefault(uid,{'uid':uid,'ready_fraction':fraction,'ping_ms':ping})
+            details.setdefault(uid,{'uid':uid,'ready_fraction':fraction,'ready_fraction_24h':rolling,'ping_ms':ping})
             details[uid].update(availability_score=ready[uid],output_units=work[uid])
     details=list(details.values())
     w=sum(work.values())
