@@ -33,7 +33,8 @@ def document():
         'report_id':'sn2-v2-11000','previous_report_id':'sn2-v2-10640','miners':[{'hotkey':'miner-hotkey','uid':58,'registration_block':100,
         'completed_requests':5,'failed_requests':0,'client_cancellations':1,'invalid_completed_requests':0,
         'valid_samples':5,'ping_samples':10,'p50_gateway_rtt_us':200000,'p95_gateway_rtt_us':300000,
-        'state_samples':5,'ready_state_samples':5,'models':[{'model_id':'openai/gpt-oss-20b',
+        'state_samples':5,'ready_state_samples':5,'switch_minutes':0,'ready_minutes_24h':5,
+        'switch_minutes_24h':0,'models':[{'model_id':'openai/gpt-oss-20b',
         'workload':'p_le_1024/o_le_1024','samples':5,'decode_tps_milli':300000,
         'p50_ttft_ms':200,'p95_ttft_ms':250,'input_tokens':100,'output_tokens':1505}]}]}
 
@@ -275,6 +276,12 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(units(11000),{58:1505})
             with self.assertRaises(ReportError):
                 units(11360)
+            # An old signed epoch in the unrevealed interval must defer v7.
+            del video['ready_minutes_24h']
+            response.read.return_value,response.headers=signed(old)
+            chain.substrate.query.side_effect=checks+pins
+            with self.assertRaisesRegex(ReportError,'Invalid metric count'):
+                units(10640)
 
     def test_prior_report_gap_defers_window(self):
         client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)

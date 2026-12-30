@@ -84,8 +84,67 @@ gateway, and token counts come from the serving runtime. The report signature
 authenticates the published measurements. Independent token and correctness
 checks provide separate evidence about execution.
 
-## Platform IM v6
+## Platform IM v7 — availability across the full epoch
 
 After burn, eligible miners share 20% by availability and 80% by delivered work. Each LLM output token earns one unit. Each second of video earns 500 units at any resolution. Five seconds and 2,500 output tokens earn equal work credit.
 
-Eligible work stays credited across model switches within the same registration. With no measured output, including legacy reports, availability determines the split. Signatures authenticate measurements without proving execution. Upgrade worker and signer together before enabling new reports.
+Eligible work stays credited across model switches within the same registration.
+When measured work is zero, the existing availability-only split applies. If
+there is only one eligible miner, normalization gives it the full miner share.
+A switch has no fixed fine. Missed minutes, failed work and lost eligibility
+are what hurt a miner's competitiveness.
+
+### Measurement and scoring
+
+1. Miner Kit reports the model, ready workers, readiness and pause state.
+   Service checks session identity, measures gateway RTT and signs aggregate
+   counts. Only Service can issue a switch order for two reviewed profiles.
+   See the [measurement contract](https://github.com/DaniLabsAI/service/blob/main/docs/validator-reports.md).
+2. The validator checks the signed report, registration and fresh fleet
+   approval. Each contributing epoch needs five observed state samples, five
+   actual ready samples, five pings and at least one completion. Operator
+   switches and replacement hardware still use the existing qualification rules.
+3. Count minutes by their close time. Missing observations, including time
+   before a new registration, contribute zero. A completed, platform-directed
+   switch can excuse up to five minutes. Exemptions never create readiness,
+   pings, work or eligibility.
+
+```text
+minutes = floor(window_end / 60) - floor(window_start / 60)
+epoch   = ready_state_samples / (minutes - switch_minutes)
+day     = ready_minutes_24h / (1440 - switch_minutes_24h)
+success = completed / (completed + failed)
+ping    = 250000 / (250000 + median_gateway_rtt_us)
+score   = epoch × (0.5 + 0.5 × day) × success × (0.95 + 0.05 × ping)
+```
+
+The trailing day includes the current epoch. The multiplier ranges from
+0.5 to 1 so a new miner can compete immediately. It affects only the
+availability score. The separate output share stays intact. Cancellations
+remain excluded. Latency here means network round trip. A signed observation
+does not prove continuous uptime or correct inference.
+
+For example, 10 ready minutes among 11 observations in a 72-minute epoch
+earn 10/72 coverage. With only those 10 ready minutes in the last day,
+the score before reliability and ping is 0.0699. The diagnostic
+`observed_ready_fraction` still describes observed samples only. In
+`platform_scoring`, the two fractions describe the latest contributing
+epoch and `availability_score` sums all contributing epochs.
+
+### Rollout checklist
+
+- [ ] Deploy Service first. Check signed counts and a full day of retained
+      observations, including coverage of the first minute of the window.
+      Check for fleet-wide telemetry gaps before enabling scoring.
+- [ ] Update Miner Kit on paired hosts before enabling directed switches.
+      Verify manual, abandoned and stale orders get no exemption.
+- [ ] Leave v6 active through the last commitment containing old reports.
+      Confirm its reveal finalized. Verify every report needed for the next
+      window has the new counters. Missing or inconsistent evidence defers
+      a new allocation. Never rewrite a signed report to fill a gap.
+- [ ] Replay that window offline. Check stable and intermittent peers with equal
+      output, unchanged owner burn, total weight 65,535 and registration pins.
+- [ ] Upgrade worker and signer together. Verify the next finalized commitment
+      and reveal against the preview for the same window and fleet. If evidence
+      diverges, restore the previous tested release and preserve any pending
+      commitment exactly.
