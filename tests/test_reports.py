@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import MagicMock,Mock,patch
 
 from bittensor_wallet import Keypair
+from async_substrate_interface.errors import StateDiscardedError
 
 from danilabs_validator.config import Settings,FINNEY_GENESIS
 from danilabs_validator.health import healthy
@@ -228,7 +229,7 @@ class ReportTests(unittest.TestCase):
             result=client.poll(chain,snapshot)
         self.assertTrue(result['cached']);client.opener.open.assert_not_called()
         with self.assertRaises(ReportError):
-            client.check_epoch(client.previous,chain,snapshot|{'last_epoch_block':11360,'epoch_index':31},check_boundaries=False)
+            client.check_epoch(client.previous,chain,snapshot|{'last_epoch_block':11360,'epoch_index':31},Mock(),check_boundaries=False)
 
     def test_commit_window_carries_wan_once_across_idle_epoch(self):
         wan='Wan-AI/Wan2.2-S2V-14B'
@@ -279,7 +280,123 @@ class ReportTests(unittest.TestCase):
         client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
         client.fetch=Mock(return_value=validated())
         with self.assertRaises(ReportError):
-            list(client.prior_reports(validated(),Mock(),{'source_block':12000},10280))
+            list(client.prior_reports(validated(),Mock(),{'source_block':12000},10280,Mock()))
+
+    def test_reassigned_uid_in_signed_report_and_fleet(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex(),
+                            reward_mode='platform_json'),SETTINGS)
+        snapshot=dict(source_hash='head',source_block=12000,last_epoch_block=11000,
+                      epoch_index=30,owner={'uid':14})
+        chain=Mock()
+        def query(module,name,args,block_hash):
+            self.assertEqual(block_hash,'head')
+            if name=='Uids':return 58 if args[1]=='miner-hotkey' else None
+            return {'Keys':'miner-hotkey','BlockAtRegistration':100}[name]
+        chain.substrate.query.side_effect=query
+        doc=document()
+        current=doc['miners'][0]
+        current.update(output_tokens_by_model={'text':1505})
+        retired=dict(current,hotkey='old',registration_block=50,output_tokens_by_model={'text':9000})
+        doc['miners'].append(retired)
+        client.opener=MagicMock()
+        response=client.opener.open.return_value.__enter__.return_value
+        def run(fleet_change=None):
+            report=client.previous=verify(*signed(doc),PUBLIC.hex(),SETTINGS,NOW)
+            fleet=dict(schema='danilabs.validator-fleet.v2',network='finney',genesis=FINNEY_GENESIS,
+                       netuid=2,observed_at=NOW,valid_until=NOW+60,gateway_status='online',
+                       report_sha256=report['report_sha256'],miners=[
+                       dict(uid=58,hotkey=m['hotkey'],registration_block=m['registration_block'],
+                            model_id='text',connected=True,ready=True,ready_slots=1,paused=False,
+                            reward_approved=True,restricted=False) for m in doc['miners']])
+            if fleet_change:fleet['miners'][1].update(fleet_change)
+            response.read.return_value,response.headers=signed(fleet)
+            with patch('time.time',return_value=NOW),patch('danilabs_validator.reports.weight_preview'):
+                return client.poll(chain,snapshot,since=10640)
+        for _ in range(2):
+            result=run()
+            self.assertEqual(result['candidate_weights'],[[58,65535]])
+            self.assertEqual(result['platform_scoring']['scores'][0]['output_units'],1505)
+            self.assertEqual(client.identities,IDENTITY)
+            self.assertEqual(result['registration_filter']['excluded_miners'][0]['registration_block'],50)
+            self.assertEqual(client.previous['miners'],doc['miners'])
+            doc['miners'].reverse()
+        for bad in [dict(registration_block=100),dict(hotkey='miner-hotkey'),dict(ready_slots=-1)]:
+            with self.assertRaises(ReportError):run(bad)
+        for bad in [dict(registration_block=100),dict(hotkey='miner-hotkey'),dict(valid_samples=6)]:
+            doc['miners'][1]=retired|bad
+            with self.assertRaises(ReportError):run()
+
+    def test_discarded_history_uses_pinned_archive_only_for_missing_evidence(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
+        chain=Mock();report=validated();e=report['epoch']
+        chain.substrate.get_block_hash.side_effect=lambda b:{11005:e['finalized_hash'],
+            11000:e['end_hash'],10640:e['start_hash'],10999:'parent'}[b]
+        snap=dict(source_block=12000,last_epoch_block=11000,epoch_index=30)
+        discarded=StateDiscardedError('pruned')
+        with patch('danilabs_validator.reports.create_substrate') as connect:
+            archive=connect.return_value
+            archive.get_block_hash.return_value=FINNEY_GENESIS
+            chain.substrate.query.side_effect=[discarded,30,360,discarded,e['end_time']*1000]
+            chain.substrate.get_block.side_effect=discarded
+            archive.query.side_effect=[10640,e['start_time']*1000]
+            def check():
+                with client.historical_reads(chain) as read:
+                    client.check_epoch(report,chain,snap,read,check_boundaries=True)
+            check()
+            self.assertEqual(archive.query.call_args_list,chain.substrate.query.call_args_list[::3])
+            archive.close.assert_called_once()
+            chain.substrate.query.side_effect=[discarded,31,360]
+            archive.query.side_effect=[10640]
+            with self.assertRaises(ReportError):check()
+            chain.substrate.query.side_effect=[discarded]
+            archive.query.side_effect=discarded
+            with self.assertRaises(StateDiscardedError):check()
+            self.assertEqual(archive.close.call_count,3)
+            chain.substrate.query.side_effect=TimeoutError()
+            with self.assertRaises(TimeoutError):check()
+            self.assertEqual(connect.call_count,3)
+
+    def test_missing_block_body_retries_only_missing_timestamps(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
+        chain=Mock();report=validated();e=report['epoch']
+        chain.substrate.get_block_hash.side_effect=lambda b:{11005:e['finalized_hash'],
+            11000:e['end_hash'],10640:e['start_hash'],10999:'parent'}[b]
+        snap=dict(source_block=12000,last_epoch_block=11000,epoch_index=30)
+        chain.substrate.get_block.return_value=None
+        def check(stamp):
+            chain.substrate.query.side_effect=[10640,30,360,stamp,e['end_time']*1000]
+            with client.historical_reads(chain) as read:
+                client.check_epoch(report,chain,snap,read,check_boundaries=True)
+        with patch('danilabs_validator.reports.create_substrate') as connect:
+            archive=connect.return_value
+            archive.get_block_hash.return_value=FINNEY_GENESIS
+            with self.assertRaises(TimeoutError):check(TimeoutError())
+            with self.assertRaises(ReportError):check(e['end_time']*1000)
+            connect.assert_not_called()
+            archive.query.return_value=e['start_time']*1000
+            for missing in (None,0,StateDiscardedError('pruned')):
+                check(missing)
+                archive.query.assert_called_with('Timestamp','Now',[],block_hash=e['start_hash'])
+            archive.get_block.return_value=None
+            for invalid in (None,e['end_time']*1000):
+                archive.query.return_value=invalid
+                with self.assertRaises(ReportError):check(None)
+
+    def test_archive_is_shared_for_backfill_and_never_used_on_localnet(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
+        chain=Mock()
+        chain.substrate.query.side_effect=StateDiscardedError('pruned')
+        with patch('danilabs_validator.reports.create_substrate') as connect:
+            archive=connect.return_value
+            archive.get_block_hash.return_value=FINNEY_GENESIS
+            archive.query.side_effect=[10,20]
+            with client.historical_reads(chain) as read:
+                self.assertEqual([read(lambda node:node.query()) for _ in range(2)],[10,20])
+            archive.close.assert_called_once()
+            client.settings=replace(SETTINGS,network='localnet',expected_genesis='local')
+            with client.historical_reads(chain) as read, self.assertRaises(StateDiscardedError):
+                read(lambda node:node.query())
+            connect.assert_called_once()
 
     def test_epoch_boundaries_checked_against_independent_chain(self):
         client=ReportClient(ReportSettings('https://api.danilabs.ai/v1/validator/reports/latest',PUBLIC.hex()),SETTINGS)
@@ -287,27 +404,30 @@ class ReportTests(unittest.TestCase):
         chain.substrate.get_block_hash.side_effect=lambda block:{11005:e['finalized_hash'],11000:e['end_hash'],10640:e['start_hash'],10999:'parent'}[block]
         chain.substrate.query.side_effect=[10640,30,360,e['start_time']*1000,e['end_time']*1000]
         snapshot={'source_hash':'fresh','source_block':12000,'last_epoch_block':11000,'epoch_index':30}
-        client.check_epoch(report,chain,snapshot,check_boundaries=True)
+        def check():
+            with client.historical_reads(chain) as read:
+                client.check_epoch(report,chain,snapshot,read,check_boundaries=True)
+        check()
         with patch('danilabs_validator.reports.create_substrate') as connect:
             archive=connect.return_value
             archive.get_block_hash.return_value=FINNEY_GENESIS
             for observed in ([10640,0,360],[0,0,360]):
                 chain.substrate.query.side_effect=[*observed,e['start_time']*1000,e['end_time']*1000]
-                archive.query.side_effect=[10640,30,360]
-                client.check_epoch(report,chain,snapshot,check_boundaries=True)
-                self.assertEqual(archive.query.call_args_list[-3:],chain.substrate.query.call_args_list[-5:-2])
+                archive.query.side_effect=[v for v,actual in zip([10640,30,360],observed) if not actual]
+                check()
+                self.assertEqual(archive.query.call_args_list[-1],chain.substrate.query.call_args_list[-4])
             self.assertEqual(archive.close.call_count,2)
             chain.substrate.query.side_effect=[10640,31,360]
-            with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+            with self.assertRaises(ReportError):check()
             self.assertEqual(connect.call_count,2)
             chain.substrate.query.side_effect=[0,0,360]
             archive.query.side_effect=[10640,29,360]
-            with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+            with self.assertRaises(ReportError):check()
             chain.substrate.query.side_effect=[0,0,360]
             archive.get_block_hash.return_value='wrong'
-            with self.assertRaisesRegex(ReportError,'genesis'):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+            with self.assertRaisesRegex(ReportError,'genesis'):check()
         chain.substrate.get_block_hash.return_value='wrong';chain.substrate.get_block_hash.side_effect=None
-        with self.assertRaises(ReportError):client.check_epoch(report,chain,snapshot,check_boundaries=True)
+        with self.assertRaises(ReportError):check()
 
     def test_unsigned_weight_preview_checks_constraints_without_signing(self):
         chain=Mock();chain.substrate.compose_call.return_value.data.data=b'encoded-runtime-call'

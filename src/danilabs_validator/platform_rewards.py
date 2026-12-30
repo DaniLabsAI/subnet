@@ -31,23 +31,26 @@ def verify_fleet(body,headers,public_key,settings,report,identities,now=None):
     if not isinstance(doc['miners'],list) or len(doc['miners'])>256:raise ReportError('Invalid fleet list')
     if doc['gateway_status'] not in ('online','unavailable','not_configured'):
         raise ReportError('Invalid gateway status')
-    seen=set();hotkeys=set()
+    seen=set();hotkeys=set();registered=[]
     for miner in doc['miners']:
         fields={'uid','hotkey','registration_block','model_id','connected','ready','paused','ready_slots','restricted','reward_approved'}
         if not isinstance(miner,dict) or set(miner)!=fields:raise ReportError('Invalid fleet miner fields')
         uid=integer(miner['uid'],65535);hotkey=miner['hotkey']
-        if not isinstance(hotkey,str) or uid in seen or hotkey in hotkeys:raise ReportError('Duplicate fleet identity')
-        seen.add(uid);hotkeys.add(hotkey)
+        pin=(uid,integer(miner['registration_block']))
+        if not isinstance(hotkey,str) or pin in seen or hotkey in hotkeys:raise ReportError('Duplicate fleet identity')
+        seen.add(pin);hotkeys.add(hotkey)
         if any(type(miner[k]) is not bool for k in ('connected','ready','paused','restricted','reward_approved')):
             raise ReportError('Invalid live state')
         integer(miner['ready_slots'],8192)
-        integer(miner['registration_block'])
         if not isinstance(miner['model_id'],str):raise ReportError('Invalid model')
         # A newly enrolled miner can be absent from the previous epoch. It
         # earns nothing until its identity and history enter a finalized report.
         if hotkey in identities and identities[hotkey]!={'uid':uid,'registration_block':miner['registration_block']}:
             raise ReportError('Live miner registration differs from finalized identity')
-    return doc
+        if hotkey in identities:registered.append(miner)
+    # A recycled UID must never let the retired device override its successor.
+    if len({m['uid'] for m in registered})!=len(registered):raise ReportError('Duplicate fleet identity')
+    return doc|{'miners':registered}
 
 def normalize(shares):
     total=sum(shares.values())
