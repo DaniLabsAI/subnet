@@ -5,7 +5,7 @@ No SSH, wallet, signer socket or extrinsic writer exists in this module.
 from __future__ import annotations
 
 import base64
-from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler, ProxyHandler
 
 import certifi
+from async_substrate_interface.errors import StateDiscardedError
 from bittensor_wallet import Keypair
 
 from .chain import create_substrate, value
@@ -297,7 +298,33 @@ class ReportClient:
         self.history={}
         self.opener=build_opener(ProxyHandler({}),NoRedirect(),HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
 
-    def check_epoch(self,report,chain,snapshot,*,check_boundaries):
+    @contextmanager
+    def historical_reads(self,chain):
+        # One lazy archive connection for the whole window, including backfill.
+        s=chain.substrate
+        archive=None
+
+        def historical(read):
+            nonlocal archive
+            if self.settings.expected_genesis!=FINNEY_GENESIS:return read(s)
+            try:
+                result=read(s)
+                if result not in (None,0):return result
+            except StateDiscardedError:
+                pass
+            # Only replace missing evidence, never a conflicting primary value.
+            if archive is None:
+                archive=create_substrate('wss://archive.chain.opentensor.ai:443')
+                if archive.get_block_hash(0)!=FINNEY_GENESIS:
+                    raise ReportError('Archive genesis mismatch')
+            return read(archive)
+
+        try:
+            yield historical
+        finally:
+            if archive is not None:archive.close()
+
+    def check_epoch(self,report,chain,snapshot,historical,*,check_boundaries):
         e=report['epoch'];s=chain.substrate
         if (e['end_block']!=snapshot['last_epoch_block'] or e['index']!=snapshot['epoch_index']
                 or e['finalized_block']>snapshot['source_block']):
@@ -308,23 +335,14 @@ class ReportClient:
                 or s.get_block_hash(e['start_block'])!=e['start_hash']):
             raise ReportError('Report boundaries are not canonical finalized blocks')
         parent=s.get_block_hash(e['end_block']-1)
-        def boundaries(node):
-            return tuple(value(node.query('SubtensorModule',name,[self.settings.netuid],block_hash=at))
-                         for name,at in [('LastEpochBlock',parent),('SubnetEpochIndex',e['end_hash']),
-                                         ('Tempo',e['end_hash'])])
-
-        expected=(e['start_block'],e['index'],e['tempo_blocks'])
-        observed=boundaries(s)
-        # Finney returns SCALE defaults for pruned state. Never override conflicting evidence.
-        if (self.settings.expected_genesis==FINNEY_GENESIS and observed!=expected
-                and all(v in (None,0,want) for v,want in zip(observed,expected))):
-            with closing(create_substrate('wss://archive.chain.opentensor.ai:443')) as archive:
-                if archive.get_block_hash(0)!=FINNEY_GENESIS:
-                    raise ReportError('Archive genesis mismatch')
-                observed=boundaries(archive)
-        if (observed!=expected
-                or block_timestamp(s,e['start_hash'])!=report['window_start']
-                or block_timestamp(s,e['end_hash'])!=report['window_end']):
+        if not parent:raise ReportError('Missing finalized epoch parent hash')
+        def boundary(name,at):
+            return historical(lambda node:value(node.query('SubtensorModule',name,[self.settings.netuid],block_hash=at)))
+        if (boundary('LastEpochBlock',parent)!=e['start_block']
+                or boundary('SubnetEpochIndex',e['end_hash'])!=e['index']
+                or boundary('Tempo',e['end_hash'])!=e['tempo_blocks']
+                or historical(lambda node:block_timestamp(node,e['start_hash']))!=report['window_start']
+                or historical(lambda node:block_timestamp(node,e['end_hash']))!=report['window_end']):
             raise ReportError('Report epoch differs from independent finalized chain evidence')
 
     def fetch(self, name, previous=None):
@@ -334,7 +352,7 @@ class ReportClient:
             return verify(response.read(MAX_BYTES+1),response.headers,self.config.public_key_hex,
                           self.settings,int(time.time()),previous)
 
-    def prior_reports(self, latest, chain, snapshot, since):
+    def prior_reports(self, latest, chain, snapshot, since, historical):
         # Walk signed half-open windows backwards. A gap defers the entire new row.
         current=latest
         while current['epoch']['start_block']>since:
@@ -343,7 +361,7 @@ class ReportClient:
             if earlier is None:
                 earlier=self.fetch(current['previous_report_id'])
                 self.check_epoch(earlier,chain,dict(snapshot,last_epoch_block=end,
-                    epoch_index=current['epoch']['index']-1),check_boundaries=True)
+                    epoch_index=current['epoch']['index']-1),historical,check_boundaries=True)
                 self.history[end]=earlier
             if (earlier['window_end']!=current['window_start']
                     or earlier['epoch']['index']+1!=current['epoch']['index']
@@ -363,42 +381,46 @@ class ReportClient:
             self.next_poll=time.monotonic()+self.config.poll_seconds
             report=self.fetch('latest',self.previous)
             cached=False
-        self.check_epoch(report,chain,snapshot,check_boundaries=not cached)
-        # Validate every signed row before considering current eligibility.
-        # The immutable epoch report may retain registrations that have since
-        # retired. They must never earn or invalidate other verified miners.
         platform_mode=self.config.reward_mode=='platform_json'
         prior=[]
-        miners=report['miners']
-        if platform_mode:
-            if since is not None:
+        with self.historical_reads(chain) as historical:
+            self.check_epoch(report,chain,snapshot,historical,check_boundaries=not cached)
+            if platform_mode and since is not None:
                 self.history={end:r for end,r in self.history.items() if end>since}
-                prior=list(self.prior_reports(report,chain,snapshot,since))
+                prior=list(self.prior_reports(report,chain,snapshot,since,historical))
             else:
                 self.history.clear()
+        miners=report['miners']
+        if platform_mode:
             self.history[current_epoch]=report
             registrations={}
             for epoch in [report,*prior]:
-                reported={m['hotkey']:{'uid':m['uid'],'registration_block':m['registration_block']}
-                          for m in epoch['miners']}
-                score(epoch,reported)
+                # A signed window can contain successive registrations of the same UID.
+                # Validate even retired rows, but never combine them in a UID score.
+                hotkeys=set();seen=set()
                 for m in epoch['miners']:
+                    pin=(m['uid'],m['registration_block'])
+                    if pin in seen or m['hotkey'] in hotkeys:raise ReportError('Duplicate miner identity')
+                    seen.add(pin);hotkeys.add(m['hotkey'])
+                    registration={'uid':m['uid'],'registration_block':m['registration_block']}
+                    score(epoch|{'miners':[m]},{m['hotkey']:registration})
                     registrations[m['hotkey'],m['uid'],m['registration_block']]=m
             miners=registrations.values()
         # Recheck current identity even when the epoch snapshot is cached.
         identities={};excluded=[]
         for miner in miners:
             hotkey=miner['hotkey']
+            reported={'uid':miner['uid'],'registration_block':miner['registration_block']}
             def q(name,args):return value(chain.substrate.query('SubtensorModule',name,args,block_hash=snapshot['source_hash']))
             uid=q('Uids',[self.settings.netuid,hotkey])
             if uid is None and platform_mode:
-                excluded.append({'uid':miner['uid'],'reason':'not_registered_at_finalized_head'})
+                excluded.append(reported|{'reason':'not_registered_at_finalized_head'})
                 continue
             if type(uid) is not int or q('Keys',[self.settings.netuid,uid])!=hotkey:raise ReportError('Finalized UID/hotkey mapping is inconsistent')
             identity={'uid':uid,'registration_block':q('BlockAtRegistration',[self.settings.netuid,uid])}
-            if identity!={'uid':miner['uid'],'registration_block':miner['registration_block']}:
+            if identity!=reported:
                 if platform_mode:
-                    excluded.append({'uid':miner['uid'],'reason':'registration_changed_at_finalized_head'})
+                    excluded.append(reported|{'reason':'registration_changed_at_finalized_head'})
                     continue
                 raise ReportError('Finalized miner registration differs from report')
             identities[hotkey]=identity

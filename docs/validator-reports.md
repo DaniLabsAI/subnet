@@ -18,7 +18,10 @@ A fresh signer starts with the latest verified report. An existing pending
 commitment keeps its original row. Retries use the saved row and report hashes.
 Only a finalized reveal or verified recovery advances the saved boundary.
 Expired commitments leave the interval open. Missing reports or historical
-chain data defer new commitments until verification succeeds.
+chain data defer new commitments until verification succeeds. If Finney has
+pruned an epoch boundary or timestamp, the validator can read the missing
+value at the same block hash from the genesis-checked archive. It rejects
+conflicting evidence. Registration checks and submissions stay on the primary RPC.
 
 ## Reports
 
@@ -41,7 +44,10 @@ The worker checks epoch boundaries and miner registrations against finalized
 Finney state. It rejects reports with invalid signatures, mismatched network
 or epoch metadata, duplicate miner identities, and inconsistent measurements.
 It rechecks miner registrations as the chain advances so a reassigned UID
-cannot inherit a prior miner's results.
+cannot inherit a prior miner's results. A platform report can contain successive
+registrations for one UID. Only the hotkey and registration block matching the
+finalized head can earn. A repeated hotkey or repeated UID and registration
+block within one report still invalidates it.
 
 ## Performance scoring
 
