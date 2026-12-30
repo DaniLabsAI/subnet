@@ -275,11 +275,12 @@ def weight_preview(result,chain,snapshot,settings,*,burn_bps=10000):
 def block_timestamp(substrate, block_hash):
     try:
         stamp=value(substrate.query('Timestamp','Now',[],block_hash=block_hash))
-    except Exception:
+    except StateDiscardedError:
         stamp=None
     if stamp in (None,0):
         # Pruned state can decode as zero. Timestamp.set is in the finalized block itself.
         block=substrate.get_block(block_hash=block_hash)
+        if block is None:return None
         timestamps=[]
         for extrinsic in block['extrinsics']:
             call=value(extrinsic)['call']

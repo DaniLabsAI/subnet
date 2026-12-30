@@ -356,6 +356,32 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):check()
             self.assertEqual(connect.call_count,3)
 
+    def test_missing_block_body_retries_only_missing_timestamps(self):
+        client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
+        chain=Mock();report=validated();e=report['epoch']
+        chain.substrate.get_block_hash.side_effect=lambda b:{11005:e['finalized_hash'],
+            11000:e['end_hash'],10640:e['start_hash'],10999:'parent'}[b]
+        snap=dict(source_block=12000,last_epoch_block=11000,epoch_index=30)
+        chain.substrate.get_block.return_value=None
+        def check(stamp):
+            chain.substrate.query.side_effect=[10640,30,360,stamp,e['end_time']*1000]
+            with client.historical_reads(chain) as read:
+                client.check_epoch(report,chain,snap,read,check_boundaries=True)
+        with patch('danilabs_validator.reports.create_substrate') as connect:
+            archive=connect.return_value
+            archive.get_block_hash.return_value=FINNEY_GENESIS
+            with self.assertRaises(TimeoutError):check(TimeoutError())
+            with self.assertRaises(ReportError):check(e['end_time']*1000)
+            connect.assert_not_called()
+            archive.query.return_value=e['start_time']*1000
+            for missing in (None,0,StateDiscardedError('pruned')):
+                check(missing)
+                archive.query.assert_called_with('Timestamp','Now',[],block_hash=e['start_hash'])
+            archive.get_block.return_value=None
+            for invalid in (None,e['end_time']*1000):
+                archive.query.return_value=invalid
+                with self.assertRaises(ReportError):check(None)
+
     def test_archive_is_shared_for_backfill_and_never_used_on_localnet(self):
         client=ReportClient(ReportSettings('https://example.org/latest',PUBLIC.hex()),SETTINGS)
         chain=Mock()
