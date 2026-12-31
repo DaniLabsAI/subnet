@@ -59,6 +59,7 @@ def row(signer, snapshot, *, pending=None):
                 or evidence['burn_bps'] != signer.policy.reward_burn_bps):
             raise CustodyError('Reward allocation policy changed')
     else:
+        signer.reward_config_sha256 = config_digest
         signer.reward_allocation = None
         signer.window_reports = None
         try:

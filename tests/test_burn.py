@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from danilabs_validator.burn import BurnBlocked, BurnSigner, commitment_hex, preflight
 from danilabs_validator.config import FINNEY_GENESIS, LOCALNET_GENESIS, Settings
@@ -11,6 +11,8 @@ from danilabs_validator.health import healthy
 from test_observer import FakeSubstrate, SETTINGS
 from danilabs_validator.chain import FinalizedChain
 from danilabs_validator.custody import RUNTIME_CODE_HASHES, RUNTIME_REVIEWS, SignerPolicy
+from danilabs_validator.reports import ReportSettings
+from danilabs_validator.worker import assess_signer
 
 
 class BurnTests(unittest.TestCase):
@@ -133,6 +135,108 @@ class BurnTests(unittest.TestCase):
                 'netuid':73,'uids':[1],'values':[65535],'salt':[1,2,3],'version_key':0},snapshot)
             self.assertNotIn('pending',restarted.state)
             self.assertEqual(restarted.state['reward_through'],75)
+
+    @patch('danilabs_validator.performance_allocation.registration_pins')
+    @patch('danilabs_validator.performance_allocation.policy_config')
+    @patch('danilabs_validator.weights.generate_weight_hash', return_value='0x' + 'ab' * 32)
+    def test_observer_tracks_revealed_row_across_reward_windows(self, digest, config, pins):
+        settings, snapshot = self.fixture()
+        settings = replace(settings, weight_submission_mode='legacy-commit-reveal')
+        snapshot['commit_reveal_enabled'] = True
+        policy = SignerPolicy(enabled=True, netuid=settings.netuid,
+                              reward_reports_config='/reports', reward_burn_bps=0)
+        reports = ReportSettings('https://example.org/latest', '00' * 32,
+                                 reward_mode='platform_json', burn_bps=0)
+        config.return_value = reports, 'approved'
+        client = Mock(config=reports, identities={'a': {'uid': 3}, 'b': {'uid': 4}})
+        client.poll.return_value = {
+            'window_reports': [[90, 'first']], 'epoch_end_block': 90,
+            'report_id': 'first', 'report_sha256': 'first',
+            'platform_scoring': {'reward_eligible': True, 'candidate_weights': [[3, 43690], [4, 21845]]}}
+
+        def start():
+            signer = BurnSigner(settings, folder+'/state.json', Mock(), policy=policy,
+                                keys=Mock(is_unlocked=True))
+            signer.chain.snapshot = lambda: snapshot
+            signer.reward_client = client
+            signer.submit = Mock(return_value={'finalized': True})
+            return signer
+
+        with tempfile.TemporaryDirectory() as folder:
+            signer = start()
+            signer.state['reward_through'] = 60
+            self.assertEqual(signer.maintain()['status'], 'committed')
+            pins.assert_called_once()
+            signer.chain.substrate.query.return_value = [[digest.return_value, 3, 100, 0]]
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            snapshot['epoch_index'] = 4
+            self.assertEqual(signer.maintain()['status'], 'revealed')
+            snapshot['validator']['weights_raw'] = [[3, 65535], [4, 32767]]
+            signer = start()
+            idle = signer.maintain()
+            self.assertEqual(idle['reward_policy']['status'], 'awaiting_next_epoch')
+            self.assertTrue(idle['policy_row_verified'])
+            self.assertTrue(assess_signer(snapshot, settings, None, idle)['burn_guard']['checks_passed'])
+            self.assertEqual(idle['desired_uids'], [])
+            signer.submit.assert_not_called()
+
+            snapshot.update(last_epoch_block=110, source_block=120, source_hash='hash-120')
+            snapshot['validator']['last_update'] = 105
+            client.poll.side_effect = TimeoutError
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            signer.submit.assert_not_called()
+            client.poll.side_effect = None
+            client.poll.return_value.update(window_reports=[[110, 'second']], epoch_end_block=110,
+                                            report_id='second', report_sha256='second')
+            client.poll.return_value['platform_scoring']['candidate_weights'] = [[3, 21845], [4, 43690]]
+            committed = signer.maintain()
+            self.assertEqual(committed['status'], 'committed')
+            self.assertEqual(committed['desired_values'], [21845, 43690])
+            self.assertEqual(committed['verified_values'], [43690, 21845])
+            self.assertTrue(committed['policy_row_verified'])
+            signer.chain.substrate.query.return_value = [[digest.return_value, 4, 120, 0]]
+            self.assertTrue(signer.maintain()['policy_row_verified'])
+            snapshot['validator']['weights_raw'] = [[3, 32767], [4, 65535]]
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+
+            # Recover a finalized second reveal whose receipt was lost on restart.
+            snapshot.update(source_block=125, source_hash='hash-125', epoch_index=5)
+            snapshot['validator']['last_update'] = 122
+            signer = start()
+            signer.chain.substrate.query.return_value = []
+            recovered = signer.maintain()
+            self.assertTrue(recovered['recovered_after_restart'])
+            self.assertTrue(recovered['policy_row_verified'])
+            self.assertEqual(recovered['verified_values'], [21845, 43690])
+            self.assertEqual(recovered['desired_values'], [])
+            self.assertTrue(assess_signer(snapshot, settings, None, recovered)['burn_guard']['checks_passed'])
+            config.return_value = reports, 'changed'
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            signer.submit.assert_not_called()
+            config.return_value = reports, 'approved'
+            saved = signer.state['revealed_row']
+            self.assertEqual(saved.pop('epoch_index'), 5)
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            saved['epoch_index'] = 6
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            saved['epoch_index'] = 5
+
+            # Fresh commits advance last_update but cannot extend the previous reveal.
+            client.poll.return_value['platform_scoring']['candidate_weights'] = [[3, 43690], [4, 21845]]
+            for epoch in (6, 8, 10):
+                block = epoch * 30
+                snapshot.update(epoch_index=epoch, source_block=block, source_hash=f'hash-{block}',
+                                last_epoch_block=block - 10)
+                client.poll.return_value.update(window_reports=[[block - 10, 'next']], epoch_end_block=block - 10)
+                committed = signer.maintain()
+                self.assertEqual(committed['status'], 'committed')
+                self.assertEqual(committed['policy_row_verified'], epoch <= 8)
+                snapshot['validator']['last_update'] = block
+                signer.chain.substrate.query.return_value = [[digest.return_value, epoch, block, 0]]
+                snapshot.update(epoch_index=epoch + 2, source_block=block + 50, source_hash=f'hash-{block + 50}')
+                expired = signer.maintain()
+                self.assertEqual(expired['status'], 'expired_commit')
+                self.assertEqual(expired['policy_row_verified'], epoch + 2 <= 8)
 
     def test_new_release_cannot_pass_using_old_or_stale_heartbeat(self):
         state={'release_commit':'new','status':'healthy','network':'localnet',

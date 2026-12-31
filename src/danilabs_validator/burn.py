@@ -177,9 +177,17 @@ class BurnSigner:
 
     def finish_reveal(self, snapshot):
         from .performance_allocation import pending_end
-        end = pending_end(self.state.pop('pending'))
+        pending = self.state.pop('pending')
+        end = pending_end(pending)
         if end is not None:
             self.state['reward_through'] = end
+        self.state.pop('revealed_row', None)
+        if 'reward_allocation' in pending:
+            self.state['revealed_row'] = {
+                'uids': pending['uids'], 'values': pending['values'],
+                'epoch_index': snapshot['epoch_index'],
+                'config_sha256': pending['reward_allocation']['config_sha256'],
+                'version_key': self.policy.version_key}
         self.persist(snapshot)
 
     def maintain(self):
@@ -207,13 +215,28 @@ class BurnSigner:
                     verified_uids, verified_values = allowed_uids, allowed_values
             except CustodyError:
                 pass
+
+        def observation():
+            # Allow one grace epoch after the next expected reveal.
+            revealed = self.state.get('revealed_row')
+            observed_uids, observed_values = verified_uids, verified_values
+            if (revealed and self.policy.reward_reports_config and
+                    self.settings.weight_submission_mode == 'legacy-commit-reveal' and
+                    self.reward_status['status'] in ('qualified', 'awaiting_next_epoch') and
+                    revealed['config_sha256'] == self.reward_config_sha256 and
+                    revealed['version_key'] == self.policy.version_key and
+                    type(revealed.get('epoch_index')) is int and revealed['epoch_index'] >= 0 and
+                    0 <= snapshot['epoch_index'] - revealed['epoch_index'] <= snapshot['reveal_period_epochs'] + 2):
+                observed_uids, observed_values = revealed['uids'], revealed['values']
+            return {"policy_row_verified": matches(snapshot, observed_uids, observed_values),
+                    "verified_uids": observed_uids, "verified_values": observed_values}
+
         common = {"network": self.settings.network, "genesis": self.settings.expected_genesis, "netuid": n,
                   "owner_uid": owner["uid"], "validator_uid": validator["uid"],
                   "finalized_source_block": snapshot["source_block"],
                   "row_100_percent_to_owner": report['burn_guard']['validator_row_100_percent_to_owner'],
                   "desired_uids": uids, "desired_values": weights,
-                  "policy_row_verified": matches(snapshot, verified_uids, verified_values),
-                  "verified_uids": verified_uids, "verified_values": verified_values,
+                  **observation(),
                   "reward_policy": getattr(self, 'reward_status', None),
                   "last_transaction": self.state.get("last_transaction"), **self.key_status()}
         if not self.keys.is_unlocked:
@@ -266,7 +289,7 @@ class BurnSigner:
             # final receipt was lost during a restart, without changing identity.
             if matches(snapshot, pending_uids, pending_weights) and validator["last_update"] > pending["prepared_block"]:
                 self.finish_reveal(snapshot)
-                return {**common, "status": "maintained", "recovered_after_restart": True}
+                return {**common, **observation(), "status": "maintained", "recovered_after_restart": True}
             if snapshot["source_block"] - pending["last_attempt_block"] < 4:
                 return {**common, "status": "pending", "reason": "awaiting commit finality"}
             pending["last_attempt_block"] = snapshot["source_block"]
