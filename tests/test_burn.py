@@ -204,11 +204,39 @@ class BurnTests(unittest.TestCase):
             snapshot['validator']['last_update'] = 122
             signer = start()
             signer.chain.substrate.query.return_value = []
-            self.assertTrue(signer.maintain()['recovered_after_restart'])
-            self.assertTrue(signer.maintain()['policy_row_verified'])
+            recovered = signer.maintain()
+            self.assertTrue(recovered['recovered_after_restart'])
+            self.assertTrue(recovered['policy_row_verified'])
+            self.assertEqual(recovered['verified_values'], [21845, 43690])
+            self.assertEqual(recovered['desired_values'], [])
+            self.assertTrue(assess_signer(snapshot, settings, None, recovered)['burn_guard']['checks_passed'])
             config.return_value = reports, 'changed'
             self.assertFalse(signer.maintain()['policy_row_verified'])
             signer.submit.assert_not_called()
+            config.return_value = reports, 'approved'
+            saved = signer.state['revealed_row']
+            self.assertEqual(saved.pop('epoch_index'), 5)
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            saved['epoch_index'] = 6
+            self.assertFalse(signer.maintain()['policy_row_verified'])
+            saved['epoch_index'] = 5
+
+            # Fresh commits advance last_update but cannot extend the previous reveal.
+            client.poll.return_value['platform_scoring']['candidate_weights'] = [[3, 43690], [4, 21845]]
+            for epoch in (6, 8, 10):
+                block = epoch * 30
+                snapshot.update(epoch_index=epoch, source_block=block, source_hash=f'hash-{block}',
+                                last_epoch_block=block - 10)
+                client.poll.return_value.update(window_reports=[[block - 10, 'next']], epoch_end_block=block - 10)
+                committed = signer.maintain()
+                self.assertEqual(committed['status'], 'committed')
+                self.assertEqual(committed['policy_row_verified'], epoch <= 8)
+                snapshot['validator']['last_update'] = block
+                signer.chain.substrate.query.return_value = [[digest.return_value, epoch, block, 0]]
+                snapshot.update(epoch_index=epoch + 2, source_block=block + 50, source_hash=f'hash-{block + 50}')
+                expired = signer.maintain()
+                self.assertEqual(expired['status'], 'expired_commit')
+                self.assertEqual(expired['policy_row_verified'], epoch + 2 <= 8)
 
     def test_new_release_cannot_pass_using_old_or_stale_heartbeat(self):
         state={'release_commit':'new','status':'healthy','network':'localnet',

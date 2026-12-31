@@ -27,7 +27,8 @@ The signer reports the next proposal in `desired_uids` and `desired_values`.
 After a verified reward reveal it saves the revealed weights for observation,
 including across restarts. While waiting for the next epoch or preparing a new
 proposal under the same policy, `verified_uids` and `verified_values` describe
-that last reveal. Both the signer and observer check it against finalized chain
+that last reveal through the next expected reveal plus one grace epoch.
+Restart recovery reports the confirmed row on the same poll. Both the signer and observer check it against finalized chain
 weights. A pending commit alone cannot establish a reveal or a miner payout.
 
 ## Reports
