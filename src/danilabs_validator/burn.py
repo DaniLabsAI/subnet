@@ -177,9 +177,16 @@ class BurnSigner:
 
     def finish_reveal(self, snapshot):
         from .performance_allocation import pending_end
-        end = pending_end(self.state.pop('pending'))
+        pending = self.state.pop('pending')
+        end = pending_end(pending)
         if end is not None:
             self.state['reward_through'] = end
+        self.state.pop('revealed_row', None)
+        if 'reward_allocation' in pending:
+            self.state['revealed_row'] = {
+                'uids': pending['uids'], 'values': pending['values'],
+                'config_sha256': pending['reward_allocation']['config_sha256'],
+                'version_key': self.policy.version_key}
         self.persist(snapshot)
 
     def maintain(self):
@@ -197,6 +204,14 @@ class BurnSigner:
         uids, weights = row(self, snapshot)
         row_ok = matches(snapshot, uids, weights)
         verified_uids, verified_values = uids, weights
+        # The observer checks the last reveal while signing targets the next window.
+        revealed = self.state.get('revealed_row')
+        if (revealed and self.policy.reward_reports_config and
+                self.settings.weight_submission_mode == 'legacy-commit-reveal' and
+                self.reward_status['status'] in ('qualified', 'awaiting_next_epoch') and
+                revealed['config_sha256'] == self.reward_config_sha256 and
+                revealed['version_key'] == self.policy.version_key):
+            verified_uids, verified_values = revealed['uids'], revealed['values']
         allocation = self.policy.qualification_allocation
         if allocation and allocation['start_at'] <= int(time.time()) < allocation['restore_by']:
             candidate = {'uids': [owner['uid'], allocation['uid']], 'values': [58982, 6553],

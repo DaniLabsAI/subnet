@@ -23,6 +23,13 @@ pruned an epoch boundary or timestamp, the validator can read the missing
 value at the same block hash from the genesis-checked archive. It rejects
 conflicting evidence. Registration checks and submissions stay on the primary RPC.
 
+The signer reports the next proposal in `desired_uids` and `desired_values`.
+After a verified reward reveal it saves the revealed weights for observation,
+including across restarts. While waiting for the next epoch or preparing a new
+proposal under the same policy, `verified_uids` and `verified_values` describe
+that last reveal. Both the signer and observer check it against finalized chain
+weights. A pending commit alone cannot establish a reveal or a miner payout.
+
 ## Reports
 
 - [Latest finalized report](https://api.danilabs.ai/v1/validator/reports/latest)
